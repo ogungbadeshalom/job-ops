@@ -9,6 +9,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "getting-started/self-hosting",
         "getting-started/gmail-oauth-setup",
+        "getting-started/sso-setup",
       ],
     },
     {
@@ -55,6 +56,8 @@ const sidebars: SidebarsConfig = {
         "extractors/golang-jobs",
         "extractors/jobindex",
         "extractors/seek",
+        "extractors/freehire",
+        "extractors/eurojobs",
         "extractors/manual",
         "extractors/ukvisajobs",
       ],
@@ -65,6 +68,7 @@ const sidebars: SidebarsConfig = {
       items: [
         "getting-started/self-hosting",
         "getting-started/gmail-oauth-setup",
+        "getting-started/sso-setup",
         "getting-started/database-backups",
         "troubleshooting/common-problems",
       ],

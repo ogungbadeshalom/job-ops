@@ -3,6 +3,7 @@ import {
   TYPST_THEME_VALUES,
 } from "../generated/typst-themes";
 import type {
+  LocationInputMode,
   LocationMatchStrictness,
   LocationSearchScope,
 } from "../location-preferences";
@@ -24,7 +25,12 @@ export interface ResumeProjectsSettings {
 }
 
 export const LLM_PROVIDER_VALUES = [
+  "atlascloud",
+  "litellm",
   "openrouter",
+  "orcarouter",
+  "requesty",
+  "api_route",
   "lmstudio",
   "ollama",
   "openai",
@@ -33,6 +39,7 @@ export const LLM_PROVIDER_VALUES = [
   "glm",
   "gemini",
   "gemini_cli",
+  "claude_cli",
   "codex",
 ] as const;
 export type LlmProviderId = (typeof LLM_PROVIDER_VALUES)[number];
@@ -66,6 +73,14 @@ export const PDF_RENDERER_LABELS: Record<PdfRenderer, string> = {
 };
 
 export type TypstTheme = (typeof TYPST_THEME_VALUES)[number];
+
+export const PDF_PAPER_SIZE_VALUES = ["auto", "a4", "letter"] as const;
+export type PdfPaperSize = (typeof PDF_PAPER_SIZE_VALUES)[number];
+export const PDF_PAPER_SIZE_LABELS: Record<PdfPaperSize, string> = {
+  auto: "Renderer default",
+  a4: "A4",
+  letter: "US Letter",
+};
 
 export const CHAT_STYLE_LANGUAGE_MODE_VALUES = [
   "manual",
@@ -189,7 +204,7 @@ export interface SearchTermsSuggestionResponse {
   source: "ai" | "fallback";
 }
 
-export type OnboardingRequirementId = "model" | "resume";
+export type OnboardingRequirementId = "profile" | "model" | "resume";
 
 export type OnboardingRequirementStatus =
   | "ready"
@@ -199,6 +214,8 @@ export type OnboardingRequirementStatus =
 
 export type OnboardingRequirementPrimaryAction =
   | "connect_model"
+  | "save_profile"
+  | "confirm_resume"
   | "upload_resume"
   | "connect_rxresume"
   | "select_rxresume_template"
@@ -243,6 +260,7 @@ export interface AppSettings {
   resumeProjects: Resolved<ResumeProjectsSettings>;
   pdfRenderer: Resolved<PdfRenderer>;
   typstTheme: Resolved<TypstTheme>;
+  pdfPaperSize: Resolved<PdfPaperSize>;
   ukvisajobsMaxJobs: Resolved<number>;
   adzunaMaxJobsPerTerm: Resolved<number>;
   gradcrackerMaxJobsPerTerm: Resolved<number>;
@@ -252,6 +270,10 @@ export interface AppSettings {
   jobindexMaxJobsPerTerm: Resolved<number>;
   searchTerms: Resolved<string[]>;
   workplaceTypes: Resolved<Array<"remote" | "hybrid" | "onsite">>;
+  onboardingProfileCompleted: Resolved<boolean>;
+  onboardingLlmCompleted: Resolved<boolean>;
+  onboardingResumeConfirmedSource: Resolved<string>;
+  onboardingLegacyMigrationPending: Resolved<boolean>;
   blockedCompanyKeywords: Resolved<string[]>;
   scoringInstructions: Resolved<string>;
   ghostwriterSystemPromptTemplate: Resolved<string>;
@@ -259,6 +281,10 @@ export interface AppSettings {
   tailoringPromptTemplate: Resolved<string>;
   scoringPromptTemplate: Resolved<string>;
   searchCities: Resolved<string>;
+  locationSearchMode: Resolved<LocationInputMode>;
+  locationLatitude: Resolved<number | null>;
+  locationLongitude: Resolved<number | null>;
+  locationRadiusMiles: Resolved<number>;
   locationSearchScope: Resolved<LocationSearchScope>;
   locationMatchStrictness: Resolved<LocationMatchStrictness>;
   jobspyResultsWanted: Resolved<number>;

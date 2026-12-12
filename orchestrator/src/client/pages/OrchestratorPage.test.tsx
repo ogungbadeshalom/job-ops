@@ -77,6 +77,8 @@ let mockAutomaticRunValues: AutomaticRunValues = {
   runBudget: 150,
   country: "united kingdom",
   cityLocations: [],
+  locationMode: "cities",
+  proximity: null,
   workplaceTypes: ["remote", "hybrid", "onsite"],
   searchScope: "selected_only",
   matchStrictness: "exact_only",
@@ -117,6 +119,8 @@ const processingJob = createJob({
 
 let mockJobs = [jobFixture, job2, processingJob];
 let mockSelectedJob: Job | null = jobFixture;
+let mockSelectedJobListItemOverride: Job | null | undefined;
+let mockSelectedJobLoadState: "idle" | "loading" | "error" = "idle";
 
 const createMatchMedia = (matches: boolean | Record<string, boolean>) =>
   vi.fn().mockImplementation((query: string) => ({
@@ -133,6 +137,12 @@ vi.mock("./orchestrator/useOrchestratorData", () => ({
   useOrchestratorData: () => ({
     jobs: mockJobs,
     selectedJob: mockSelectedJob,
+    selectedJobListItem:
+      mockSelectedJobListItemOverride === undefined
+        ? mockSelectedJob
+        : mockSelectedJobListItemOverride,
+    selectedJobLoadState: mockSelectedJobLoadState,
+    retrySelectedJob: vi.fn(),
     stats: {
       discovered: 1,
       processing: 1,
@@ -147,6 +157,7 @@ vi.mock("./orchestrator/useOrchestratorData", () => ({
     pipelineTerminalEvent: mockPipelineTerminalEvent,
     setIsRefreshPaused: vi.fn(),
     loadJobs: mockLoadJobs,
+    applySelectedJobUpdate: vi.fn(),
   }),
 }));
 
@@ -174,6 +185,11 @@ vi.mock("../hooks/useSettings", () => ({
     settings: {
       ukvisajobsEmail: null,
       ukvisajobsPasswordHint: null,
+      locationSearchMode: {
+        value: "cities",
+        default: "radius",
+        override: "cities",
+      },
     },
     refreshSettings: vi.fn(),
   }),
@@ -196,11 +212,11 @@ vi.mock("./orchestrator/OrchestratorHeader", () => ({
     <div data-testid="header">
       {!hideRunAction ? (
         <button type="button" onClick={onOpenAutomaticRun}>
-          {isSearchComposerOpen ? "Close Search" : "Run Search"}
+          {isSearchComposerOpen ? "Close Search" : "Find jobs"}
         </button>
       ) : null}
       <button type="button" onClick={onOpenManualImport}>
-        Import job manually
+        Add a job
       </button>
       <button type="button" onClick={onCancelPipeline}>
         Cancel Pipeline
@@ -415,33 +431,21 @@ vi.mock("./orchestrator/JobListPanel", () => ({
   ),
 }));
 
-vi.mock("./orchestrator/RunModeModal", () => ({
-  RunModeModal: ({
-    open,
-    mode,
+vi.mock("./orchestrator/OrchestratorSearchComposer", () => ({
+  OrchestratorSearchComposer: ({
     onSaveAndRunAutomatic,
   }: {
-    open: boolean;
-    mode: "automatic" | "manual";
     onSaveAndRunAutomatic: (values: AutomaticRunValues) => Promise<void>;
   }) => (
-    <div data-testid="run-mode-modal">
-      {open ? (
-        <>
-          <h1>
-            {mode === "automatic"
-              ? "What kind of jobs are you looking for?"
-              : "Review job details"}
-          </h1>
-          <button
-            type="button"
-            data-testid="run-automatic"
-            onClick={() => void onSaveAndRunAutomatic(mockAutomaticRunValues)}
-          >
-            Run automatic
-          </button>
-        </>
-      ) : null}
+    <div data-testid="search-composer">
+      <h1>Find your next role</h1>
+      <button
+        type="button"
+        data-testid="run-automatic"
+        onClick={() => void onSaveAndRunAutomatic(mockAutomaticRunValues)}
+      >
+        Start search
+      </button>
     </div>
   ),
 }));
@@ -506,11 +510,11 @@ const pressKeyOn = (
 };
 
 const openAutomaticRunComposer = () => {
-  fireEvent.click(screen.getByRole("button", { name: /run search/i }));
+  fireEvent.click(screen.getByRole("button", { name: /find jobs/i }));
 };
 
 const openManualImport = () => {
-  fireEvent.click(screen.getByRole("button", { name: /import job manually/i }));
+  fireEvent.click(screen.getByRole("button", { name: /add a job/i }));
 };
 
 describe("OrchestratorPage", () => {
@@ -526,6 +530,8 @@ describe("OrchestratorPage", () => {
     mockPipelineSources = ["linkedin"];
     mockJobs = [jobFixture, job2, processingJob];
     mockSelectedJob = jobFixture;
+    mockSelectedJobListItemOverride = undefined;
+    mockSelectedJobLoadState = "idle";
     mockLoadJobs = vi.fn().mockResolvedValue(undefined);
     mockAutomaticRunValues = {
       topN: 12,
@@ -535,6 +541,8 @@ describe("OrchestratorPage", () => {
       runBudget: 150,
       country: "united kingdom",
       cityLocations: [],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid", "onsite"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -565,6 +573,26 @@ describe("OrchestratorPage", () => {
 
     fireEvent.click(screen.getByText("To Discovered"));
     expect(screen.getByTestId("location").textContent).toContain("/discovered");
+  });
+
+  it("redirects the removed Applied tab to the In Progress board", () => {
+    window.matchMedia = createMatchMedia(
+      true,
+    ) as unknown as typeof window.matchMedia;
+
+    render(
+      <MemoryRouter initialEntries={["/jobs/applied"]}>
+        <LocationWatcher />
+        <Routes>
+          <Route path="/jobs/:tab" element={<OrchestratorPage />} />
+          <Route path="/jobs/:tab/:jobId" element={<OrchestratorPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/applications/in-progress",
+    );
   });
 
   it("requests pipeline cancellation when running", async () => {
@@ -1024,16 +1052,20 @@ describe("OrchestratorPage", () => {
       expect(api.updateSettings).toHaveBeenCalledWith({
         searchTerms: ["backend"],
         workplaceTypes: ["remote", "hybrid", "onsite"],
-        jobspyResultsWanted: 150,
-        gradcrackerMaxJobsPerTerm: 150,
-        naukriMaxJobsPerTerm: 150,
-        ukvisajobsMaxJobs: 150,
-        adzunaMaxJobsPerTerm: 150,
-        startupjobsMaxJobsPerTerm: 150,
-        jobindexMaxJobsPerTerm: 150,
-        seekMaxJobsPerTerm: 150,
+        jobspyResultsWanted: 300,
+        gradcrackerMaxJobsPerTerm: 300,
+        naukriMaxJobsPerTerm: 300,
+        ukvisajobsMaxJobs: 300,
+        adzunaMaxJobsPerTerm: 300,
+        startupjobsMaxJobsPerTerm: 300,
+        jobindexMaxJobsPerTerm: 300,
+        seekMaxJobsPerTerm: 300,
         jobspyCountryIndeed: "united kingdom",
         searchCities: null,
+        locationSearchMode: "cities",
+        locationLatitude: null,
+        locationLongitude: null,
+        locationRadiusMiles: 50,
         locationSearchScope: "selected_only",
         locationMatchStrictness: "exact_only",
       });
@@ -1042,11 +1074,12 @@ describe("OrchestratorPage", () => {
       topN: 12,
       minSuitabilityScore: 55,
       sources: ["linkedin"],
-      runBudget: 150,
+      runBudget: 300,
       searchTerms: ["backend"],
       scoringInstructions: "",
       country: "united kingdom",
       cityLocations: [],
+      proximity: null,
       workplaceTypes: ["remote", "hybrid", "onsite"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -1106,14 +1139,14 @@ describe("OrchestratorPage", () => {
 
     expect(
       screen.getByRole("heading", {
-        name: /what kind of jobs are you looking for\?/i,
+        name: /find your next role/i,
       }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /close search/i }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /run search/i }),
+      screen.queryByRole("button", { name: /find jobs/i }),
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/no jobs found/i)).not.toBeInTheDocument();
   });
@@ -1137,11 +1170,33 @@ describe("OrchestratorPage", () => {
 
     expect(
       screen.queryByRole("heading", {
-        name: /what kind of jobs are you looking for\?/i,
+        name: /find your next role/i,
       }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /run search/i }),
+      screen.getByRole("button", { name: /find jobs/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("always opens Find jobs even when the previous mode was manual", () => {
+    localStorage.setItem("jobops.pipeline.run-mode.v1", "manual");
+    window.matchMedia = createMatchMedia(
+      true,
+    ) as unknown as typeof window.matchMedia;
+
+    render(
+      <MemoryRouter initialEntries={["/jobs/ready"]}>
+        <Routes>
+          <Route path="/jobs/:tab" element={<OrchestratorPage />} />
+          <Route path="/jobs/:tab/:jobId" element={<OrchestratorPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    openAutomaticRunComposer();
+
+    expect(
+      screen.getByRole("heading", { name: /find your next role/i }),
     ).toBeInTheDocument();
   });
 
@@ -1192,17 +1247,42 @@ describe("OrchestratorPage", () => {
 
     expect(
       screen.getByRole("heading", {
-        name: /what kind of jobs are you looking for\?/i,
+        name: /find your next role/i,
       }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /run search/i }),
+      screen.queryByRole("button", { name: /find jobs/i }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /import job manually/i }),
+      screen.getByRole("button", { name: /add a job/i }),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("summary")).not.toBeInTheDocument();
     expect(screen.queryByText(/no jobs found/i)).not.toBeInTheDocument();
+  });
+
+  it("shows pipeline progress instead of the composer during a first run", () => {
+    mockJobs = [];
+    mockSelectedJob = null;
+    mockIsPipelineRunning = true;
+    window.matchMedia = createMatchMedia(
+      true,
+    ) as unknown as typeof window.matchMedia;
+
+    render(
+      <MemoryRouter initialEntries={["/jobs/ready"]}>
+        <Routes>
+          <Route path="/jobs/:tab" element={<OrchestratorPage />} />
+          <Route path="/jobs/:tab/:jobId" element={<OrchestratorPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("summary")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", {
+        name: /find your next role/i,
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it("opens manual import from the first-run search composer state", () => {
@@ -1239,6 +1319,8 @@ describe("OrchestratorPage", () => {
       runBudget: 150,
       country: "united kingdom",
       cityLocations: ["London", "Manchester"],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid", "onsite"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -1278,6 +1360,8 @@ describe("OrchestratorPage", () => {
       runBudget: 150,
       country: "united kingdom",
       cityLocations: ["Leeds", "Manchester"],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid", "onsite"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -1317,6 +1401,8 @@ describe("OrchestratorPage", () => {
       runBudget: 150,
       country: "united kingdom",
       cityLocations: ["Leeds", "Manchester"],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid", "onsite"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -1428,6 +1514,8 @@ describe("OrchestratorPage", () => {
       runBudget: 150,
       country: "united states",
       cityLocations: [],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid", "onsite"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -1536,10 +1624,39 @@ describe("OrchestratorPage", () => {
       expect(locationText()).toContain("/discovered");
     });
 
-    pressKey("4");
+    pressKey("3");
     await waitFor(() => {
       expect(locationText()).toContain("/all");
     });
+  });
+
+  it("opens the listing from summary data while full job details load", () => {
+    window.matchMedia = createMatchMedia(
+      true,
+    ) as unknown as typeof window.matchMedia;
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    mockSelectedJob = null;
+    mockSelectedJobListItemOverride = job2;
+    mockSelectedJobLoadState = "loading";
+
+    render(
+      <MemoryRouter initialEntries={["/jobs/discovered/job-2"]}>
+        <Routes>
+          <Route path="/jobs/:tab/:jobId" element={<OrchestratorPage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    pressKey("o");
+
+    expect(openSpy).toHaveBeenCalledWith(
+      job2.applicationLink,
+      "_blank",
+      "noopener,noreferrer",
+    );
+    pressKey("r");
+    expect(api.processJob).not.toHaveBeenCalled();
+    openSpy.mockRestore();
   });
 
   it("triggers skip, mark applied, and move-to-ready actions from shortcuts", async () => {

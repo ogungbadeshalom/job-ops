@@ -9,10 +9,10 @@ import { tabs } from "./constants";
 import { FloatingJobActionsBar } from "./FloatingJobActionsBar";
 import { OrchestratorJobsWorkspace } from "./OrchestratorJobsWorkspace";
 import { OrchestratorMobileJobDrawer } from "./OrchestratorMobileJobDrawer";
-import type { RunMode } from "./run-mode";
 import { useFilteredJobs } from "./useFilteredJobs";
 import { useJobSelectionActions } from "./useJobSelectionActions";
 import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import type { SelectedJobLoadState } from "./useOrchestratorData";
 import type { useOrchestratorFilters } from "./useOrchestratorFilters";
 import type { useOrchestratorNavigation } from "./useOrchestratorNavigation";
 import type { useOrchestratorUiState } from "./useOrchestratorUiState";
@@ -22,15 +22,18 @@ import { getJobCounts, getSourcesWithJobs } from "./utils";
 interface OrchestratorJobWorkspaceContainerProps {
   jobs: JobListItem[];
   selectedJob: Job | null;
+  selectedJobListItem: JobListItem | null;
+  selectedJobLoadState: SelectedJobLoadState;
+  retrySelectedJob: () => void;
   stats: Record<JobStatus, number>;
   isLoading: boolean;
   isPipelineRunning: boolean;
-  loadJobs: () => Promise<void>;
+  loadJobs: (job?: Job) => Promise<void>;
   setIsRefreshPaused: (paused: boolean) => void;
   filters: ReturnType<typeof useOrchestratorFilters>;
   navigation: ReturnType<typeof useOrchestratorNavigation>;
   ui: ReturnType<typeof useOrchestratorUiState>;
-  openRunMode: (mode: RunMode) => void;
+  onFindJobs: () => void;
 }
 
 export const OrchestratorJobWorkspaceContainer: React.FC<
@@ -38,6 +41,9 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
 > = ({
   jobs,
   selectedJob,
+  selectedJobListItem,
+  selectedJobLoadState,
+  retrySelectedJob,
   stats,
   isLoading,
   isPipelineRunning,
@@ -46,7 +52,7 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
   filters,
   navigation,
   ui,
-  openRunMode,
+  onFindJobs,
 }) => {
   const jobListHandleRef = useRef<VirtualListHandle | null>(null);
   const activeJobs = useFilteredJobs(jobs, {
@@ -55,6 +61,7 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
     sourceFilter: filters.sourceFilter,
     sponsorFilter: filters.sponsorFilter,
     salaryFilter: filters.salaryFilter,
+    scoreFilter: filters.scoreFilter,
     postedWithinDays: filters.postedWithinDays,
     employmentTypes: filters.employmentTypes,
     location: filters.location,
@@ -73,6 +80,14 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
     if (!tabDef || tabDef.statuses.length === 0) return selectedJob;
     return tabDef.statuses.includes(selectedJob.status) ? selectedJob : null;
   }, [navigation.activeTab, selectedJob]);
+  const visibleSelectedJobListItem = useMemo(() => {
+    if (!selectedJobListItem) return null;
+    const tabDef = tabs.find((tab) => tab.id === navigation.activeTab);
+    if (!tabDef || tabDef.statuses.length === 0) return selectedJobListItem;
+    return tabDef.statuses.includes(selectedJobListItem.status)
+      ? selectedJobListItem
+      : null;
+  }, [navigation.activeTab, selectedJobListItem]);
 
   const {
     selectedJobIds,
@@ -122,6 +137,7 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
     activeJobs,
     selectedJobId: navigation.selectedJobId,
     selectedJob: visibleSelectedJob,
+    selectedJobSummary: visibleSelectedJobListItem,
     selectedJobIds,
     isDesktop: ui.isDesktop,
     handleSelectJobId: navigation.handleSelectJobId,
@@ -172,24 +188,24 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
       navigation.activeTab === "all"
     ) {
       return {
-        label: "Run search",
-        onClick: () => openRunMode("automatic"),
+        label: "Find jobs",
+        onClick: onFindJobs,
       };
     }
 
     return undefined;
-  }, [counts.discovered, handleTabChange, navigation.activeTab, openRunMode]);
+  }, [counts.discovered, handleTabChange, navigation.activeTab, onFindJobs]);
 
   const secondaryEmptyStateAction = useMemo(() => {
     if (navigation.activeTab === "ready") {
       return {
-        label: "Run search",
-        onClick: () => openRunMode("automatic"),
+        label: "Find jobs",
+        onClick: onFindJobs,
       };
     }
 
     return undefined;
-  }, [navigation.activeTab, openRunMode]);
+  }, [navigation.activeTab, onFindJobs]);
 
   const emptyStateMessage = useMemo(() => {
     if (filters.dateFilter.dimensions.length === 0) {
@@ -208,6 +224,10 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
           jobs={jobs}
           activeJobs={activeJobs}
           selectedJob={visibleSelectedJob}
+          selectedJobListItem={visibleSelectedJobListItem}
+          selectedJobLoadState={
+            visibleSelectedJobListItem ? selectedJobLoadState : "idle"
+          }
           selectedJobId={navigation.selectedJobId}
           selectedJobIds={selectedJobIds}
           activeTab={navigation.activeTab}
@@ -219,6 +239,7 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
           sourceFilter={filters.sourceFilter}
           sponsorFilter={filters.sponsorFilter}
           salaryFilter={filters.salaryFilter}
+          scoreFilter={filters.scoreFilter}
           postedWithinDays={filters.postedWithinDays}
           employmentTypes={filters.employmentTypes}
           locationFilter={filters.location}
@@ -238,6 +259,7 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
           onSourceFilterChange={filters.setSourceFilter}
           onSponsorFilterChange={filters.setSponsorFilter}
           onSalaryFilterChange={filters.setSalaryFilter}
+          onScoreFilterChange={filters.setScoreFilter}
           onPostedWithinChange={filters.setPostedWithinDays}
           onEmploymentTypesChange={filters.setEmploymentTypes}
           onLocationFilterChange={filters.setLocation}
@@ -250,6 +272,7 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
           onSelectJobId={navigation.handleSelectJobId}
           onJobUpdated={loadJobs}
           onPauseRefreshChange={setIsRefreshPaused}
+          onRetrySelectedJob={retrySelectedJob}
         />
       </div>
 
@@ -271,10 +294,15 @@ export const OrchestratorJobWorkspaceContainer: React.FC<
           activeTab={navigation.activeTab}
           activeJobs={activeJobs}
           selectedJob={visibleSelectedJob}
+          selectedJobListItem={visibleSelectedJobListItem}
+          selectedJobLoadState={
+            visibleSelectedJobListItem ? selectedJobLoadState : "idle"
+          }
           onOpenChange={ui.onDetailDrawerOpenChange}
           onSelectJobId={navigation.handleSelectJobId}
           onJobUpdated={loadJobs}
           onPauseRefreshChange={setIsRefreshPaused}
+          onRetrySelectedJob={retrySelectedJob}
         />
       )}
 

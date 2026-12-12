@@ -6,6 +6,15 @@ import {
 } from "./utils";
 
 describe("settings utils", () => {
+  it("offers API Route with authenticated model discovery", () => {
+    const config = getLlmProviderConfig("api_route");
+    expect(config.label).toBe("API Route");
+    expect(config.showApiKey).toBe(true);
+    expect(config.showBaseUrl).toBe(false);
+    expect(config.keyHelperHref).toBe("https://www.api-route.com/api-keys");
+    expect(supportsLlmModelSuggestions("api_route")).toBe(true);
+    expect(normalizeLlmProvider("api-route")).toBe("api_route");
+  });
   it("treats openai-compatible as a dedicated configurable provider", () => {
     const config = getLlmProviderConfig("openai_compatible");
 
@@ -18,8 +27,14 @@ describe("settings utils", () => {
   });
 
   it("exposes provider key links for hosted providers", () => {
+    expect(getLlmProviderConfig("atlascloud").keyHelperHref).toBe(
+      "https://www.atlascloud.ai/console/api-keys",
+    );
     expect(getLlmProviderConfig("openrouter").keyHelperHref).toBe(
       "https://openrouter.ai/keys",
+    );
+    expect(getLlmProviderConfig("orcarouter").keyHelperHref).toBe(
+      "https://www.orcarouter.ai/console",
     );
     expect(getLlmProviderConfig("openai").keyHelperHref).toBe(
       "https://platform.openai.com/api-keys",
@@ -35,6 +50,7 @@ describe("settings utils", () => {
     );
     expect(getLlmProviderConfig("ollama").keyHelperHref).toBeNull();
     expect(getLlmProviderConfig("gemini_cli").keyHelperHref).toBeNull();
+    expect(getLlmProviderConfig("claude_cli").keyHelperHref).toBeNull();
     expect(getLlmProviderConfig("codex").keyHelperHref).toBeNull();
   });
 
@@ -46,6 +62,12 @@ describe("settings utils", () => {
 
   it("treats gemini_cli as a local provider without API key and base URL inputs", () => {
     const config = getLlmProviderConfig("gemini_cli");
+    expect(config.showApiKey).toBe(false);
+    expect(config.showBaseUrl).toBe(false);
+  });
+
+  it("treats claude_cli as a local provider without API key and base URL inputs", () => {
+    const config = getLlmProviderConfig("claude_cli");
     expect(config.showApiKey).toBe(false);
     expect(config.showBaseUrl).toBe(false);
   });
@@ -70,6 +92,20 @@ describe("settings utils", () => {
     expect(config.baseUrlHelper).toContain("http://localhost:11434");
     expect(config.baseUrlHelper).toContain("http://host.docker.internal:11434");
     expect(config.baseUrlHelper).toContain("http://172.17.0.1:11434");
+  });
+
+  it("treats LiteLLM as a proxy with a base URL and an optional virtual key", () => {
+    const config = getLlmProviderConfig("litellm");
+
+    expect(config.label).toBe("LiteLLM");
+    expect(config.showApiKey).toBe(true);
+    expect(config.requiresApiKey).toBe(false);
+    expect(config.showBaseUrl).toBe(true);
+    expect(config.baseUrlPlaceholder).toBe("http://localhost:4000");
+    expect(config.baseUrlHelper).toContain("http://host.docker.internal:4000");
+    expect(config.keyHelperHref).toBe(
+      "https://docs.litellm.ai/docs/proxy/virtual_keys",
+    );
   });
 
   it("normalizes the hyphenated openai-compatible alias", () => {
@@ -104,12 +140,17 @@ describe("settings utils", () => {
   });
 
   it("only enables model suggestions for supported providers", () => {
+    expect(supportsLlmModelSuggestions("atlascloud")).toBe(true);
+    expect(supportsLlmModelSuggestions("litellm")).toBe(true);
     expect(supportsLlmModelSuggestions("openai")).toBe(true);
     expect(supportsLlmModelSuggestions("anthropic")).toBe(true);
     expect(supportsLlmModelSuggestions("glm")).toBe(true);
     expect(supportsLlmModelSuggestions("gemini")).toBe(true);
     expect(supportsLlmModelSuggestions("gemini_cli")).toBe(true);
+    expect(supportsLlmModelSuggestions("claude_cli")).toBe(true);
     expect(supportsLlmModelSuggestions("ollama")).toBe(true);
+    expect(supportsLlmModelSuggestions("requesty")).toBe(true);
+    expect(supportsLlmModelSuggestions("orcarouter")).toBe(true);
     expect(supportsLlmModelSuggestions("openrouter")).toBe(false);
   });
 });

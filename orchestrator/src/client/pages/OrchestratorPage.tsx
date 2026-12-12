@@ -1,7 +1,9 @@
 import { ManualImportSheet } from "@client/components/ManualImportSheet";
 import { useSettings } from "@client/hooks/useSettings";
+import type { Job } from "@shared/types.js";
 import type React from "react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { trackProductEvent } from "@/lib/analytics";
 import { OrchestratorHeader } from "./orchestrator/OrchestratorHeader";
 import { OrchestratorJobWorkspaceContainer } from "./orchestrator/OrchestratorJobWorkspaceContainer";
 import { OrchestratorSearchComposer } from "./orchestrator/OrchestratorSearchComposer";
@@ -28,6 +30,9 @@ export const OrchestratorPage: React.FC = () => {
   const {
     jobs,
     selectedJob,
+    selectedJobListItem,
+    selectedJobLoadState,
+    retrySelectedJob,
     stats,
     isLoading,
     isPipelineRunning,
@@ -35,7 +40,19 @@ export const OrchestratorPage: React.FC = () => {
     pipelineTerminalEvent,
     setIsRefreshPaused,
     loadJobs,
+    applySelectedJobUpdate,
   } = useOrchestratorData(navigation.selectedJobId);
+
+  const handleJobUpdated = useCallback(
+    async (job?: Job) => {
+      if (job) {
+        applySelectedJobUpdate(job);
+        return;
+      }
+      await loadJobs();
+    },
+    [applySelectedJobUpdate, loadJobs],
+  );
 
   useNavigationRefresh(loadJobs);
 
@@ -56,10 +73,8 @@ export const OrchestratorPage: React.FC = () => {
   const {
     isRunModeModalOpen,
     setIsRunModeModalOpen,
-    runMode,
-    setRunMode,
     isCancelling,
-    openRunMode,
+    openSearch,
     handleCancelPipeline,
     handleSaveAndRunAutomatic,
     handleManualImported,
@@ -73,11 +88,21 @@ export const OrchestratorPage: React.FC = () => {
     navigateWithContext: navigation.navigateWithContext,
   });
 
-  const isFirstRunWorkspace = !isLoading && jobs.length === 0;
+  const isFirstRunWorkspace =
+    !isLoading && jobs.length === 0 && !isPipelineRunning;
   const isSearchComposerVisible = isRunModeModalOpen || isFirstRunWorkspace;
+  const wasSearchComposerVisible = useRef(false);
+
+  useEffect(() => {
+    if (isSearchComposerVisible && !wasSearchComposerVisible.current) {
+      trackProductEvent("jobs_search_composer_opened", { mode: "automatic" });
+    }
+    wasSearchComposerVisible.current = isSearchComposerVisible;
+  }, [isSearchComposerVisible]);
+
   const canToggleSearchComposer = !isFirstRunWorkspace;
   const searchPresetProps = usePipelineSearchPresets({
-    enabled: isSearchComposerVisible && runMode === "automatic",
+    enabled: isSearchComposerVisible,
   });
   const ui = useOrchestratorUiState({
     isSearchComposerVisible,
@@ -90,11 +115,11 @@ export const OrchestratorPage: React.FC = () => {
       return;
     }
 
-    openRunMode("automatic");
+    openSearch();
   }, [
     canToggleSearchComposer,
     isSearchComposerVisible,
-    openRunMode,
+    openSearch,
     setIsRunModeModalOpen,
   ]);
 
@@ -112,7 +137,9 @@ export const OrchestratorPage: React.FC = () => {
         }
         onOpenAutomaticRun={handleToggleAutomaticRun}
         onCancelPipeline={handleCancelPipeline}
-        onOpenManualImport={() => setIsManualImportOpen(true)}
+        onOpenManualImport={() => {
+          setIsManualImportOpen(true);
+        }}
       />
 
       <main
@@ -124,7 +151,6 @@ export const OrchestratorPage: React.FC = () => {
       >
         {isSearchComposerVisible ? (
           <OrchestratorSearchComposer
-            mode={runMode}
             settings={settings ?? null}
             enabledSources={enabledSources}
             pipelineSources={pipelineSources}
@@ -136,25 +162,25 @@ export const OrchestratorPage: React.FC = () => {
             onSetSelectedWatchlistSourceIds={setSelectedWatchlistSourceIds}
             isWatchlistSourcesLoading={isWatchlistSourcesLoading}
             isPipelineRunning={isPipelineRunning}
-            onOpenChange={setIsRunModeModalOpen}
-            onModeChange={setRunMode}
             onSaveAndRunAutomatic={handleSaveAndRunAutomatic}
-            onManualImported={handleManualImported}
             {...searchPresetProps}
           />
         ) : (
           <OrchestratorJobWorkspaceContainer
             jobs={jobs}
             selectedJob={selectedJob}
+            selectedJobListItem={selectedJobListItem}
+            selectedJobLoadState={selectedJobLoadState}
+            retrySelectedJob={retrySelectedJob}
             stats={stats}
             isLoading={isLoading}
             isPipelineRunning={isPipelineRunning}
-            loadJobs={loadJobs}
+            loadJobs={handleJobUpdated}
             setIsRefreshPaused={setIsRefreshPaused}
             filters={filters}
             navigation={navigation}
             ui={ui}
-            openRunMode={openRunMode}
+            onFindJobs={openSearch}
           />
         )}
       </main>

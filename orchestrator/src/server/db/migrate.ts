@@ -40,6 +40,48 @@ function tableExists(tableName: string): boolean {
   return Boolean(row);
 }
 
+function rebuildAccountSubscriptionsKey(): void {
+  if (!tableExists("account_subscriptions")) return;
+  const userIdIsPrimaryKey = (
+    sqlite.prepare("PRAGMA table_info(account_subscriptions)").all() as Array<{
+      name: string;
+      pk: number;
+    }>
+  ).some((column) => column.name === "user_id" && column.pk > 0);
+  if (!userIdIsPrimaryKey) return;
+
+  sqlite.exec(`
+    PRAGMA foreign_keys = OFF;
+    CREATE TABLE account_subscriptions_new (
+      user_id TEXT NOT NULL,
+      tenant_id TEXT NOT NULL,
+      stripe_customer_id TEXT NOT NULL UNIQUE,
+      stripe_subscription_id TEXT UNIQUE,
+      stripe_subscription_created_at INTEGER,
+      stripe_price_id TEXT,
+      stripe_status TEXT,
+      current_period_end INTEGER,
+      cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+      UNIQUE(tenant_id, user_id)
+    );
+    INSERT OR IGNORE INTO account_subscriptions_new
+      (user_id, tenant_id, stripe_customer_id, stripe_subscription_id,
+       stripe_subscription_created_at, stripe_price_id, stripe_status,
+       current_period_end, cancel_at_period_end, created_at, updated_at)
+    SELECT user_id, tenant_id, stripe_customer_id, stripe_subscription_id,
+      stripe_subscription_created_at, stripe_price_id, stripe_status,
+      current_period_end, cancel_at_period_end, created_at, updated_at
+    FROM account_subscriptions;
+    DROP TABLE account_subscriptions;
+    ALTER TABLE account_subscriptions_new RENAME TO account_subscriptions;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
 function addTenantColumn(tableName: string): void {
   if (!tableExists(tableName) || tableHasColumn(tableName, "tenant_id")) {
     return;
@@ -158,8 +200,8 @@ const migrations = [
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     display_name TEXT,
-    password_hash TEXT NOT NULL,
-    password_salt TEXT NOT NULL,
+    password_hash TEXT,
+    password_salt TEXT,
     is_system_admin INTEGER NOT NULL DEFAULT 0,
     is_disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -176,6 +218,23 @@ const migrations = [
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
     UNIQUE(user_id, tenant_id)
+  )`,
+
+  `CREATE TABLE IF NOT EXISTS account_subscriptions (
+    user_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    stripe_customer_id TEXT NOT NULL UNIQUE,
+    stripe_subscription_id TEXT UNIQUE,
+    stripe_subscription_created_at INTEGER,
+    stripe_price_id TEXT,
+    stripe_status TEXT,
+    current_period_end INTEGER,
+    cancel_at_period_end INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+    UNIQUE(tenant_id, user_id)
   )`,
 
   `CREATE TABLE IF NOT EXISTS hosted_usage_counters (
@@ -419,6 +478,25 @@ const migrations = [
 
   `CREATE INDEX IF NOT EXISTS idx_auth_sessions_revoked_at
     ON auth_sessions(revoked_at)`,
+
+  `CREATE TABLE IF NOT EXISTS sso_identities (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'tenant_default',
+    user_id TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK (provider IN ('google', 'github', 'oidc')),
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    email TEXT,
+    display_name TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(provider, issuer, subject),
+    FOREIGN KEY (tenant_id) REFERENCES tenants(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+
+  `CREATE INDEX IF NOT EXISTS idx_sso_identities_user_id
+    ON sso_identities(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_hosted_usage_counters_tenant_user_period
     ON hosted_usage_counters(tenant_id, user_id, period)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_hosted_usage_counters_tenant_user_period_action_unique
@@ -1636,6 +1714,47 @@ function rebuildPostApplicationPrivateTables(): void {
   }
 }
 
+function ensureNullableUserPasswordColumns(): void {
+  const columns = sqlite.prepare("PRAGMA table_info(users)").all() as Array<{
+    name: string;
+    notnull: number;
+  }>;
+  const passwordHash = columns.find(
+    (column) => column.name === "password_hash",
+  );
+  if (!passwordHash || passwordHash.notnull === 0) return;
+
+  sqlite.exec("PRAGMA foreign_keys = OFF");
+  try {
+    sqlite.exec(`
+      DROP TABLE IF EXISTS users_new;
+      CREATE TABLE users_new (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE,
+        display_name TEXT,
+        password_hash TEXT,
+        password_salt TEXT,
+        is_system_admin INTEGER NOT NULL DEFAULT 0,
+        is_disabled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      INSERT INTO users_new (
+        id, username, display_name, password_hash, password_salt,
+        is_system_admin, is_disabled, created_at, updated_at
+      )
+      SELECT
+        id, username, display_name, password_hash, password_salt,
+        is_system_admin, is_disabled, created_at, updated_at
+      FROM users;
+      DROP TABLE users;
+      ALTER TABLE users_new RENAME TO users;
+    `);
+  } finally {
+    sqlite.exec("PRAGMA foreign_keys = ON");
+  }
+}
+
 function seedLegacyOwnerFromBasicAuth(): void {
   const existing = sqlite
     .prepare("SELECT count(*) AS count FROM users")
@@ -1677,12 +1796,52 @@ function seedLegacyOwnerFromBasicAuth(): void {
   sqlite.exec("DELETE FROM auth_sessions");
 }
 
+function seedLegacyOnboardingMigration(): void {
+  sqlite.exec(`CREATE TABLE IF NOT EXISTS app_data_migrations (
+    id TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`);
+
+  const migrationId = "onboarding-markers-v1";
+  const applied = sqlite
+    .prepare("SELECT 1 FROM app_data_migrations WHERE id = ?")
+    .get(migrationId);
+  if (applied) return;
+
+  sqlite.exec(`INSERT OR IGNORE INTO settings(
+    tenant_id, user_id, key, value, created_at, updated_at
+  )
+  SELECT scopes.tenant_id, scopes.user_id, 'onboardingLegacyMigrationPending', '1', datetime('now'), datetime('now')
+  FROM (
+    SELECT tenant_id, user_id FROM settings WHERE key NOT LIKE 'onboarding%'
+    UNION
+    SELECT tenant_id, user_id FROM design_resume_documents
+  ) AS scopes
+  WHERE NOT EXISTS (
+    SELECT 1 FROM settings existing
+    WHERE existing.tenant_id = scopes.tenant_id
+      AND coalesce(existing.user_id, '') = coalesce(scopes.user_id, '')
+      AND existing.key IN (
+        'onboardingProfileCompleted',
+        'onboardingLlmCompleted',
+        'onboardingResumeConfirmedSource',
+        'onboardingLegacyMigrationPending'
+      )
+  )`);
+  sqlite
+    .prepare("INSERT INTO app_data_migrations(id) VALUES (?)")
+    .run(migrationId);
+}
+
 console.log("🔐 Applying tenancy compatibility migrations...");
+rebuildAccountSubscriptionsKey();
 ensureTenantColumns();
+ensureNullableUserPasswordColumns();
 seedLegacyOwnerFromBasicAuth();
 ensurePrivateUserColumns();
 rebuildPostApplicationPrivateTables();
 rebuildSettingsTable();
+seedLegacyOnboardingMigration();
 ensureTracerLinksUniqueIndex();
 sqlite.exec("DROP INDEX IF EXISTS idx_settings_tenant_key_unique");
 sqlite.exec("DROP INDEX IF EXISTS idx_settings_tenant_user_key_unique");

@@ -2,6 +2,7 @@ import type {
   CreatePipelineSearchPresetInput,
   JobSource,
   LocationMatchStrictness,
+  LocationProximity,
   LocationSearchScope,
   PipelineProgressState,
   PipelineRun,
@@ -23,6 +24,27 @@ export async function getPipelineProgressSnapshot(): Promise<PipelineProgressSta
   return fetchApi<PipelineProgressState>("/pipeline/progress/snapshot");
 }
 
+export async function detectLocationCountry(point: {
+  latitude: number;
+  longitude: number;
+}): Promise<{ country: string }> {
+  return fetchApi<{ country: string }>("/pipeline/location-country", {
+    method: "POST",
+    body: JSON.stringify(point),
+  });
+}
+
+export async function previewLocationArea(
+  proximity: LocationProximity,
+  signal?: AbortSignal,
+): Promise<{ locations: string[] }> {
+  return fetchApi<{ locations: string[] }>("/pipeline/location-area-preview", {
+    method: "POST",
+    body: JSON.stringify(proximity),
+    signal,
+  });
+}
+
 export async function getPipelineRuns(): Promise<PipelineRun[]> {
   return fetchApi<PipelineRun[]>("/pipeline/runs");
 }
@@ -41,18 +63,58 @@ export async function prepareChallengeViewer(): Promise<{
   });
 }
 
-export async function solvePipelineChallenge(extractorId: string): Promise<{
-  status: "solved";
+export async function solvePipelineChallenge(extractorId: string): Promise<
+  | {
+      status: "solved";
+      extractorId: string;
+      challengesRemaining: number;
+      cookiesSaved: number;
+    }
+  | { status: "cancelled"; extractorId: string }
+> {
+  return fetchApi<
+    | {
+        status: "solved";
+        extractorId: string;
+        challengesRemaining: number;
+        cookiesSaved: number;
+      }
+    | { status: "cancelled"; extractorId: string }
+  >("/pipeline/solve-challenge", {
+    method: "POST",
+    body: JSON.stringify({ extractorId }),
+  });
+}
+
+export async function skipPipelineChallengeSearch(
+  extractorId: string,
+): Promise<{
+  status: "skipped";
+  remaining: number;
+}> {
+  return fetchApi<{ status: "skipped"; remaining: number }>(
+    "/pipeline/skip-challenge-search",
+    {
+      method: "POST",
+      body: JSON.stringify({ extractorId }),
+    },
+  );
+}
+
+export async function cancelPipelineChallengeSource(
+  extractorId: string,
+): Promise<{
+  status: "cancelled";
   extractorId: string;
-  challengesRemaining: number;
-  cookiesSaved: number;
+  remaining: number;
+  wasSolving: boolean;
 }> {
   return fetchApi<{
-    status: "solved";
+    status: "cancelled";
     extractorId: string;
-    challengesRemaining: number;
-    cookiesSaved: number;
-  }>("/pipeline/solve-challenge", {
+    remaining: number;
+    wasSolving: boolean;
+  }>("/pipeline/cancel-challenge-source", {
     method: "POST",
     body: JSON.stringify({ extractorId }),
   });
@@ -138,6 +200,7 @@ export async function runPipeline(config?: {
   scoringInstructions?: string;
   country?: string;
   cityLocations?: string[];
+  proximity?: LocationProximity | null;
   workplaceTypes?: Array<"remote" | "hybrid" | "onsite">;
   searchScope?: LocationSearchScope;
   matchStrictness?: LocationMatchStrictness;

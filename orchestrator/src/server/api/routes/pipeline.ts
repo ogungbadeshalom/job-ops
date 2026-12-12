@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import {
   AppError,
   badRequest,
@@ -10,14 +9,16 @@ import {
 import { fail, ok, okWithMeta } from "@infra/http";
 import { logger } from "@infra/logger";
 import { runWithRequestContext } from "@infra/request-context";
+import { sanitizeUnknown } from "@infra/sanitize";
 import { setupSse, startSseHeartbeat, writeSseData } from "@infra/sse";
-import { getDataDir } from "@server/config/dataDir";
 import { isDemoMode } from "@server/config/demo";
 import {
   type ExtractorRegistry,
   getExtractorRegistry,
 } from "@server/extractors/registry";
 import {
+  beginPipelineChallengeSolve,
+  cancelPipelineChallengeSource,
   getPendingChallenges,
   getPipelineStatus,
   getProgress,
@@ -25,6 +26,7 @@ import {
   resolvePipelineChallenge,
   resumePipelineScoring,
   runPipeline,
+  skipPipelineChallengeSearch,
   subscribeToProgress,
 } from "@server/pipeline/index";
 import * as pipelineRepo from "@server/repositories/pipeline";
@@ -34,23 +36,43 @@ import {
   buildChallengeViewerUrl,
   createChallengeViewerSession,
   ensureChallengeViewer,
+  revokeChallengeViewerSessions,
 } from "@server/services/challenge-viewer";
 import { simulatePipelineRun } from "@server/services/demo-simulator";
+import {
+  closeHiringCafeBrowser,
+  hasHiringCafeBrowserChallenge,
+  readHiringCafeBrowserPage,
+  waitForHiringCafeBrowserChallenge,
+} from "@server/services/hiring-cafe-browser";
 import { reserveHostedUsage } from "@server/services/hosted-usage";
 import { planPipelineSearch } from "@server/services/pipeline-search-plan";
 import { ensurePipelineSearchTerms } from "@server/services/pipeline-search-terms";
+import {
+  resolveCountryAtPoint,
+  resolveNearbyPlaceNames,
+} from "@server/services/proximity-search";
+import {
+  getPrivateCloudflareCookieStorageDir,
+  getPrivateDataScope,
+} from "@server/tenancy/private-scope";
 import { PIPELINE_EXTRACTOR_SOURCE_IDS } from "@shared/extractors";
 import {
   createLocationIntent,
   planLocationSources,
 } from "@shared/location-intelligence.js";
 import {
+  LOCATION_INPUT_MODE_VALUES,
   LOCATION_MATCH_STRICTNESS_VALUES,
   LOCATION_SEARCH_SCOPE_VALUES,
 } from "@shared/location-preferences.js";
 import type {
   PipelineProgressState,
   PipelineStatusResponse,
+} from "@shared/types";
+import {
+  MAX_PIPELINE_RUN_BUDGET,
+  normalizePipelineRunBudget,
 } from "@shared/types";
 import { type Request, type Response, Router } from "express";
 import { z } from "zod";
@@ -63,6 +85,18 @@ const pipelineSourceSchema = z.enum(
     ...(typeof PIPELINE_EXTRACTOR_SOURCE_IDS)[number][],
   ],
 );
+const pipelineRunBudgetSchema = z
+  .number()
+  .int()
+  .max(MAX_PIPELINE_RUN_BUDGET)
+  .transform(normalizePipelineRunBudget);
+const locationCountrySchema = z.object({
+  latitude: z.number().finite().min(-90).max(90),
+  longitude: z.number().finite().min(-180).max(180),
+});
+const locationAreaSchema = locationCountrySchema.extend({
+  radiusMiles: z.number().int().min(1).max(200),
+});
 
 function toSelectedSourcesValue(
   sources: readonly string[] | undefined,
@@ -127,6 +161,44 @@ pipelineRouter.get("/status", async (_req: Request, res: Response) => {
     );
   }
 });
+
+pipelineRouter.post(
+  "/location-country",
+  async (req: Request, res: Response) => {
+    try {
+      const point = locationCountrySchema.parse(req.body);
+      const country = await resolveCountryAtPoint(point);
+      ok(res, { country });
+    } catch (error) {
+      fail(
+        res,
+        error instanceof z.ZodError
+          ? badRequest("Invalid map point.", error.flatten())
+          : serviceUnavailable(
+              "Unable to detect the country at the selected map point.",
+            ),
+      );
+    }
+  },
+);
+
+pipelineRouter.post(
+  "/location-area-preview",
+  async (req: Request, res: Response) => {
+    try {
+      const proximity = locationAreaSchema.parse(req.body);
+      const locations = await resolveNearbyPlaceNames(proximity);
+      ok(res, { locations });
+    } catch (error) {
+      fail(
+        res,
+        error instanceof z.ZodError
+          ? badRequest("Invalid map area.", error.flatten())
+          : serviceUnavailable("Unable to preview locations in this map area."),
+      );
+    }
+  },
+);
 
 /**
  * GET /api/pipeline/progress/snapshot - Get the current pipeline progress state
@@ -199,12 +271,21 @@ const pipelineSearchPresetConfigSchema = z.object({
   sources: z.array(pipelineSourceSchema).min(1),
   country: z.string().trim().max(100),
   cityLocations: z.array(z.string().trim().min(1).max(100)).max(25),
+  locationMode: z.enum(LOCATION_INPUT_MODE_VALUES).optional(),
+  proximity: z
+    .object({
+      latitude: z.number().finite().min(-90).max(90),
+      longitude: z.number().finite().min(-180).max(180),
+      radiusMiles: z.number().int().min(1).max(200),
+    })
+    .nullable()
+    .optional(),
   workplaceTypes: z.array(z.enum(WORKPLACE_TYPE_VALUES)).min(1).max(3),
   searchScope: z.enum(LOCATION_SEARCH_SCOPE_VALUES),
   matchStrictness: z.enum(LOCATION_MATCH_STRICTNESS_VALUES),
   topN: z.number().int().min(1).max(50),
   minSuitabilityScore: z.number().int().min(0).max(100),
-  runBudget: z.number().int().min(50).max(1000),
+  runBudget: pipelineRunBudgetSchema,
   scoringInstructions: z.string().trim().max(4000).optional().default(""),
   automaticPresetId: z
     .enum(["fast", "balanced", "detailed", "custom"])
@@ -430,11 +511,19 @@ const runPipelineSchema = z.object({
   topN: z.number().min(1).max(50).optional(),
   minSuitabilityScore: z.number().min(0).max(100).optional(),
   sources: z.array(pipelineSourceSchema).min(1).optional(),
-  runBudget: z.number().min(50).max(1000).optional(),
+  runBudget: pipelineRunBudgetSchema.optional(),
   searchTerms: z.array(z.string().trim().min(1)).optional(),
   scoringInstructions: z.string().trim().max(4000).optional(),
   country: z.string().trim().optional(),
   cityLocations: z.array(z.string().trim().min(1)).optional(),
+  proximity: z
+    .object({
+      latitude: z.number().finite().min(-90).max(90),
+      longitude: z.number().finite().min(-180).max(180),
+      radiusMiles: z.number().int().min(1).max(200),
+    })
+    .nullable()
+    .optional(),
   workplaceTypes: z
     .array(z.enum(WORKPLACE_TYPE_VALUES))
     .min(1)
@@ -456,6 +545,7 @@ pipelineRouter.post("/run", async (req: Request, res: Response) => {
     const locationIntent = createLocationIntent({
       selectedCountry: config.country,
       cityLocations: config.cityLocations,
+      proximity: config.proximity,
       workplaceTypes: config.workplaceTypes,
       geoScope: config.searchScope,
       matchStrictness: config.matchStrictness,
@@ -545,6 +635,7 @@ pipelineRouter.post("/run", async (req: Request, res: Response) => {
           minSuitabilityScore: config.minSuitabilityScore,
           sources: config.sources,
           scoringInstructions: config.scoringInstructions,
+          runBudget: config.runBudget,
           locationIntent,
           watchlistSelectedSourceIds: config.watchlistSelectedSourceIds,
         },
@@ -562,6 +653,7 @@ pipelineRouter.post("/run", async (req: Request, res: Response) => {
         selected_sources: toSelectedSourcesValue(config.sources),
         top_n: config.topN,
         min_suitability_score: config.minSuitabilityScore,
+        run_budget: config.runBudget,
         country: config.country,
         has_city_locations: Array.isArray(config.cityLocations)
           ? config.cityLocations.length > 0
@@ -611,6 +703,7 @@ pipelineRouter.post("/cancel", async (_req: Request, res: Response) => {
     if (!cancelResult.accepted) {
       return fail(res, conflict("No running pipeline to cancel"));
     }
+    await closeHiringCafeBrowser(getPrivateDataScope().scopeKey);
 
     logger.info("Pipeline cancellation requested", {
       route: "/api/pipeline/cancel",
@@ -684,12 +777,22 @@ pipelineRouter.post(
   async (_req: Request, res: Response) => {
     try {
       const status = await ensureChallengeViewer();
-      const session = status.available ? createChallengeViewerSession() : null;
+      const scopeKey = getPrivateDataScope().scopeKey;
+      const session = status.available
+        ? createChallengeViewerSession(scopeKey)
+        : null;
+      if (status.available && !session) {
+        return fail(
+          res,
+          conflict("Challenge viewer is busy with another workspace"),
+        );
+      }
       ok(res, {
-        available: status.available,
-        viewerUrl: status.available
-          ? buildChallengeViewerUrl({ token: session?.token ?? "" })
-          : null,
+        available: status.available && Boolean(session),
+        viewerUrl:
+          status.available && session
+            ? buildChallengeViewerUrl({ token: session?.token ?? "" })
+            : null,
         reason: status.available ? null : status.reason,
       });
     } catch (error) {
@@ -720,6 +823,7 @@ const solveChallengeSchema = z.object({
 });
 
 pipelineRouter.post("/solve-challenge", async (req: Request, res: Response) => {
+  let finishSolve: (() => void) | null = null;
   try {
     const body = solveChallengeSchema.parse(req.body);
 
@@ -737,6 +841,22 @@ pipelineRouter.post("/solve-challenge", async (req: Request, res: Response) => {
     // source of truth — prevents solving a different URL than the one that
     // actually triggered the challenge.
     const challengeUrl = match.url;
+    const solveAbort = new AbortController();
+    finishSolve = beginPipelineChallengeSolve(body.extractorId, solveAbort);
+    if (!finishSolve) {
+      return fail(res, conflict("Challenge solve already in progress"));
+    }
+
+    const respondCancelled = () => {
+      logger.info(
+        "Challenge solve cancelled because the source was cancelled",
+        {
+          route: "/api/pipeline/solve-challenge",
+          extractorId: body.extractorId,
+        },
+      );
+      return ok(res, { status: "cancelled", extractorId: body.extractorId });
+    };
 
     logger.info("Launching challenge solver", {
       route: "/api/pipeline/solve-challenge",
@@ -746,19 +866,91 @@ pipelineRouter.post("/solve-challenge", async (req: Request, res: Response) => {
 
     // Cookies are runtime state, so keep them with the database/PDFs under
     // DATA_DIR rather than under extractor source directories.
-    const storageDir = join(getDataDir(), "cloudflare-cookies");
+    const storageDir = getPrivateCloudflareCookieStorageDir();
 
     // Dynamic import: browser-utils pulls in playwright which is heavy.
     // A top-level import would slow down every server startup even though
     // most pipeline runs never hit a challenge.
     await ensureChallengeViewer();
+    if (solveAbort.signal.aborted) {
+      return respondCancelled();
+    }
 
-    const { solveChallenge } = await import("browser-utils");
-    const result = await solveChallenge(
-      challengeUrl,
-      body.extractorId,
-      storageDir,
-    );
+    const scopeKey = getPrivateDataScope().scopeKey;
+    let result: Awaited<
+      ReturnType<typeof import("browser-utils")["solveChallenge"]>
+    >;
+    if (body.extractorId === "hiringcafe") {
+      try {
+        let challenged = hasHiringCafeBrowserChallenge(scopeKey, challengeUrl);
+        if (!challenged) {
+          if (solveAbort.signal.aborted) {
+            await closeHiringCafeBrowser(scopeKey);
+            return respondCancelled();
+          }
+          const page = await readHiringCafeBrowserPage(
+            scopeKey,
+            storageDir,
+            challengeUrl,
+          );
+          challenged = page.challenged;
+        }
+        if (
+          challenged &&
+          !hasHiringCafeBrowserChallenge(scopeKey, challengeUrl)
+        ) {
+          return fail(
+            res,
+            conflict("Challenge viewer is busy with another workspace"),
+          );
+        }
+        let outcome: "clear" | "timeout";
+        if (!challenged) {
+          outcome = "clear";
+        } else {
+          if (solveAbort.signal.aborted) {
+            await closeHiringCafeBrowser(scopeKey);
+            return respondCancelled();
+          }
+          outcome = await waitForHiringCafeBrowserChallenge(
+            scopeKey,
+            challengeUrl,
+            5 * 60 * 1000,
+          );
+        }
+        result =
+          outcome === "clear"
+            ? { status: "solved", cookiesSaved: 0 }
+            : { status: "timeout" };
+        if (result.status === "timeout") {
+          await closeHiringCafeBrowser(scopeKey);
+        }
+      } catch (error) {
+        await closeHiringCafeBrowser(scopeKey);
+        logger.warn("Hiring Cafe browser solve failed", {
+          route: "/api/pipeline/solve-challenge",
+          extractorId: body.extractorId,
+          error: sanitizeUnknown(error),
+        });
+        result = {
+          status: "error",
+          message: "Browser solve failed",
+        };
+      }
+    } else {
+      const { solveChallenge } = await import("browser-utils");
+      result = await solveChallenge(
+        challengeUrl,
+        body.extractorId,
+        storageDir,
+        5 * 60 * 1000,
+        solveAbort.signal,
+      );
+    }
+
+    if (solveAbort.signal.aborted) {
+      return respondCancelled();
+    }
 
     if (result.status === "solved") {
       const { remaining } = resolvePipelineChallenge(body.extractorId);
@@ -791,7 +983,14 @@ pipelineRouter.post("/solve-challenge", async (req: Request, res: Response) => {
           ),
         );
       } else {
-        fail(res, serviceUnavailable(`Solver error: ${result.message}`));
+        fail(
+          res,
+          serviceUnavailable(
+            result.status === "cancelled"
+              ? "Challenge solve cancelled"
+              : `Solver error: ${result.message}`,
+          ),
+        );
       }
     }
   } catch (error) {
@@ -806,5 +1005,89 @@ pipelineRouter.post("/solve-challenge", async (req: Request, res: Response) => {
         message: error instanceof Error ? error.message : "Unknown error",
       }),
     );
+  } finally {
+    finishSolve?.();
+    revokeChallengeViewerSessions(getPrivateDataScope().scopeKey);
   }
 });
+
+pipelineRouter.post(
+  "/skip-challenge-search",
+  async (req: Request, res: Response) => {
+    try {
+      const body = solveChallengeSchema.parse(req.body);
+      const result = skipPipelineChallengeSearch(body.extractorId);
+      if (result.status === "not_found") {
+        return fail(res, notFound("No pending challenge for this extractor"));
+      }
+      if (result.status === "busy") {
+        return fail(res, conflict("Wait for the solve attempt to finish"));
+      }
+      if (result.status === "not_allowed") {
+        return fail(
+          res,
+          conflict("Try solving this Hiring Cafe search before skipping it"),
+        );
+      }
+      await closeHiringCafeBrowser(getPrivateDataScope().scopeKey);
+      logger.info("Skipped challenged Hiring Cafe search", {
+        route: "/api/pipeline/skip-challenge-search",
+        extractorId: body.extractorId,
+        challengesRemaining: result.remaining,
+      });
+      ok(res, result);
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return fail(res, badRequest(error.message, error.flatten()));
+      }
+      fail(
+        res,
+        new AppError({
+          status: 500,
+          code: "INTERNAL_ERROR",
+          message: error instanceof Error ? error.message : "Unknown error",
+        }),
+      );
+    }
+  },
+);
+
+pipelineRouter.post(
+  "/cancel-challenge-source",
+  async (req: Request, res: Response) => {
+    try {
+      const body = solveChallengeSchema.parse(req.body);
+      const result = cancelPipelineChallengeSource(body.extractorId);
+      if (result.status === "not_found") {
+        return fail(res, notFound("No pending challenge for this extractor"));
+      }
+      if (body.extractorId === "hiringcafe") {
+        await closeHiringCafeBrowser(getPrivateDataScope().scopeKey);
+      }
+      logger.info("Cancelled challenged source", {
+        route: "/api/pipeline/cancel-challenge-source",
+        extractorId: body.extractorId,
+        challengesRemaining: result.remaining,
+        wasSolving: result.wasSolving,
+      });
+      ok(res, {
+        status: "cancelled",
+        extractorId: body.extractorId,
+        remaining: result.remaining,
+        wasSolving: result.wasSolving,
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        return fail(res, badRequest(error.message, error.flatten()));
+      }
+      fail(
+        res,
+        new AppError({
+          status: 500,
+          code: "INTERNAL_ERROR",
+          message: error instanceof Error ? error.message : "Unknown error",
+        }),
+      );
+    }
+  },
+);

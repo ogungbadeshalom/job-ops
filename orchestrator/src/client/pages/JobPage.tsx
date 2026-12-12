@@ -1,3 +1,4 @@
+import { resolveResumeProjectSelection } from "@shared/resume-projects";
 import {
   type ApplicationStage,
   type ApplicationTask,
@@ -17,6 +18,7 @@ import {
   MessageSquareText,
   PlusCircle,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import React from "react";
 import {
@@ -142,6 +144,7 @@ export const JobPage: React.FC = () => {
   const queryClient = useQueryClient();
   const [isLogModalOpen, setIsLogModalOpen] = React.useState(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = React.useState(false);
+  const [isDeleteJobModalOpen, setIsDeleteJobModalOpen] = React.useState(false);
   const [isEditDetailsOpen, setIsEditDetailsOpen] = React.useState(false);
   const [isUploadingPdf, setIsUploadingPdf] = React.useState(false);
   const [activeAction, setActiveAction] = React.useState<string | null>(null);
@@ -162,22 +165,22 @@ export const JobPage: React.FC = () => {
   const jobQuery = useQuery<Job | null>({
     queryKey: ["jobs", "detail", id ?? null] as const,
     queryFn: () => (id ? api.getJob(id) : Promise.resolve(null)),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && activeAction !== "delete-job",
   });
   const eventsQuery = useQuery<StageEvent[]>({
     queryKey: ["jobs", "stage-events", id ?? null] as const,
     queryFn: () => (id ? api.getJobStageEvents(id) : Promise.resolve([])),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && activeAction !== "delete-job",
   });
   const notesQuery = useQuery<JobNote[]>({
     queryKey: queryKeys.jobs.notes(id ?? ""),
     queryFn: () => (id ? api.getJobNotes(id) : Promise.resolve([])),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && activeAction !== "delete-job",
   });
   const tasksQuery = useQuery<ApplicationTask[]>({
     queryKey: ["jobs", "tasks", id ?? null] as const,
     queryFn: () => (id ? api.getJobTasks(id) : Promise.resolve([])),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && activeAction !== "delete-job",
   });
 
   useQueryErrorToast(
@@ -214,19 +217,30 @@ export const JobPage: React.FC = () => {
     activeMemoryView === "note" ? null : notesQuery.error,
     "Failed to load notes. Please try again.",
   );
-  const selectedProjectIds = React.useMemo(
+  const storedSelectedProjectIds = React.useMemo(
     () => parseSelectedProjectIds(job?.selectedProjectIds),
     [job?.selectedProjectIds],
   );
-  const selectedProjectIdsKey = selectedProjectIds.join(",");
+  const effectiveSelectedProjectIds = React.useMemo(() => {
+    const resumeProjects = settings?.resumeProjects.value;
+    if (!resumeProjects || catalog.length === 0) {
+      return storedSelectedProjectIds;
+    }
+
+    return resolveResumeProjectSelection({
+      catalog,
+      resumeProjects,
+      selectedProjectIds: storedSelectedProjectIds,
+    }).effectiveSelectedIds;
+  }, [catalog, settings?.resumeProjects.value, storedSelectedProjectIds]);
   const selectedProjects = React.useMemo(
     () =>
-      selectedProjectIds.map(
+      effectiveSelectedProjectIds.map(
         (projectId) =>
           catalog.find((project) => project.id === projectId)?.name ??
           projectId,
       ),
-    [catalog, selectedProjectIds],
+    [catalog, effectiveSelectedProjectIds],
   );
   const sourceLabel = job
     ? (sourceLabels[job.source] ?? formatJobSourceLabel(job.source))
@@ -254,13 +268,6 @@ export const JobPage: React.FC = () => {
   React.useEffect(() => {
     let isCancelled = false;
 
-    if (selectedProjectIdsKey.length === 0) {
-      setCatalog([]);
-      return () => {
-        isCancelled = true;
-      };
-    }
-
     void api
       .getResumeProjectsCatalog()
       .then((nextCatalog) => {
@@ -277,7 +284,7 @@ export const JobPage: React.FC = () => {
     return () => {
       isCancelled = true;
     };
-  }, [selectedProjectIdsKey]);
+  }, []);
 
   const loadData = React.useCallback(async () => {
     if (!id) return;
@@ -299,8 +306,8 @@ export const JobPage: React.FC = () => {
     eventId?: string,
   ) => {
     if (!job) return;
-    if (job.status !== "in_progress") {
-      toast.error("Move this job to In Progress to track stages.");
+    if (job.status !== "applied" && job.status !== "in_progress") {
+      toast.error("Mark this job as applied to track stages.");
       return;
     }
 
@@ -379,23 +386,40 @@ export const JobPage: React.FC = () => {
     });
   };
 
-  const handleMoveToInProgress = async () => {
-    await runAction("move-in-progress", async () => {
-      if (!job) return;
-      await updateJobMutation.mutateAsync({
-        id: job.id,
-        update: { status: "in_progress" },
-      });
-      toast.success("Moved to in progress");
-    });
-  };
-
   const handleSkip = async () => {
     await runAction("skip", async () => {
       if (!job) return;
       await skipJobMutation.mutateAsync(job.id);
       toast.message("Job skipped");
     });
+  };
+
+  const handleDeleteJob = async () => {
+    if (!job || activeAction !== null) return;
+    try {
+      setActiveAction("delete-job");
+      await api.deleteJob(job.id);
+      await queryClient.cancelQueries({ queryKey: queryKeys.jobs.all });
+      await Promise.all(
+        [
+          queryKeys.jobs.all,
+          queryKeys.tracer.all,
+          queryKeys.postApplication.all,
+        ].map((queryKey) =>
+          queryClient.invalidateQueries({ queryKey, refetchType: "none" }),
+        ),
+      );
+      queryClient.removeQueries({
+        predicate: ({ queryKey }) =>
+          (queryKey[0] === "jobs" || queryKey[0] === "tracer") &&
+          queryKey[2] === job.id,
+      });
+      navigate(jobPageBackTo ?? getFallbackBackTarget(job), { replace: true });
+      toast.success("Job deleted");
+    } catch (error) {
+      showErrorToast(error, "Failed to delete job");
+      setActiveAction(null);
+    }
   };
 
   const handleRescore = async () => {
@@ -496,7 +520,8 @@ export const JobPage: React.FC = () => {
     : null;
   const isClosedStage = currentStage === "closed";
   const isInProgress = job?.status === "in_progress";
-  const canLogEvents = isInProgress && !isClosedStage;
+  const isApplied = job?.status === "applied";
+  const canLogEvents = (isInProgress || isApplied) && !isClosedStage;
   const jobLink = job ? job.applicationLink || job.jobUrl : null;
   const isBusy = activeAction !== null;
   const isRegeneratingPdf = isPdfRegenerating(job);
@@ -508,7 +533,6 @@ export const JobPage: React.FC = () => {
   const pdfActionsDisabled = !job?.pdfPath || isRegeneratingPdf;
   const isDiscovered = job?.status === "discovered";
   const isReady = job?.status === "ready";
-  const isApplied = job?.status === "applied";
   const baseJobPath = id ? `/job/${id}` : "";
   const latestNote = notes[0] ?? null;
   const latestEvent = events.at(-1) ?? null;
@@ -544,14 +568,30 @@ export const JobPage: React.FC = () => {
           Back
         </Button>
         {job && (
-          <Badge
-            variant="outline"
-            className="border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-          >
-            {currentStage
-              ? STAGE_LABELS[currentStage as ApplicationStage] || currentStage
-              : job.status}
-          </Badge>
+          <div className="flex items-center gap-2">
+            <Badge
+              variant="outline"
+              className="border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+            >
+              {currentStage
+                ? STAGE_LABELS[currentStage as ApplicationStage] || currentStage
+                : job.status}
+            </Badge>
+            <Button
+              variant="destructive"
+              size="sm"
+              onClick={() => setIsDeleteJobModalOpen(true)}
+              disabled={
+                isBusy ||
+                isUploadingPdf ||
+                isRegeneratingPdf ||
+                job.status === "processing"
+              }
+            >
+              <Trash2 data-icon="inline-start" />
+              {activeAction === "delete-job" ? "Deleting..." : "Delete job"}
+            </Button>
+          </div>
         )}
       </div>
 
@@ -836,12 +876,13 @@ export const JobPage: React.FC = () => {
                   </div>
                 </div>
                 <div className="p-4">
-                  {!isInProgress && (
+                  {!isInProgress && !isApplied && (
                     <div className="mb-4 rounded-md border border-dashed border-border/60 p-3 text-sm text-muted-foreground">
-                      Move this job to In Progress to track application stages.
+                      Mark this job as applied to start tracking application
+                      stages.
                     </div>
                   )}
-                  {isInProgress && isClosedStage && (
+                  {(isInProgress || isApplied) && isClosedStage && (
                     <div className="mb-4 rounded-md border border-dashed border-border/60 p-3 text-sm text-muted-foreground">
                       This application is closed. Stage logging is disabled.
                     </div>
@@ -849,8 +890,8 @@ export const JobPage: React.FC = () => {
                   <JobTimeline
                     events={events}
                     discoveredAt={job.discoveredAt}
-                    onEdit={isInProgress ? handleEditEvent : undefined}
-                    onDelete={isInProgress ? confirmDeleteEvent : undefined}
+                    onEdit={canLogEvents ? handleEditEvent : undefined}
+                    onDelete={canLogEvents ? confirmDeleteEvent : undefined}
                   />
                 </div>
               </section>
@@ -895,7 +936,6 @@ export const JobPage: React.FC = () => {
               pdfDownloadLabel={pdfLabels.download}
               onStartTailoring={() => navigate(`/jobs/discovered/${job.id}`)}
               onMarkApplied={() => void handleMarkApplied()}
-              onMoveToInProgress={() => void handleMoveToInProgress()}
               onOpenLogEvent={() => setIsLogModalOpen(true)}
               onEditTailoring={() => navigate(`/jobs/ready/${job.id}`)}
               onViewPdf={() => {
@@ -930,6 +970,14 @@ export const JobPage: React.FC = () => {
         }}
         onLog={handleLogEvent}
         editingEvent={editingEvent}
+      />
+
+      <ConfirmDelete
+        isOpen={isDeleteJobModalOpen}
+        onClose={() => setIsDeleteJobModalOpen(false)}
+        onConfirm={() => void handleDeleteJob()}
+        title="Delete job permanently?"
+        description={`Permanently delete “${job?.title}” at ${job?.employer}, including its notes, documents, timeline, and chat history? This cannot be undone. The job may be discovered again in future searches.`}
       />
 
       <ConfirmDelete

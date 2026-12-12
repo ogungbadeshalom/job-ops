@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { anthropicStrategy } from "./anthropic";
+import { apiRouteStrategy } from "./api-route";
+import { atlasCloudStrategy } from "./atlascloud";
 import { geminiStrategy } from "./gemini";
 import { glmStrategy } from "./glm";
+import { liteLlmStrategy } from "./litellm";
 import { lmStudioStrategy } from "./lmstudio";
 import { ollamaStrategy } from "./ollama";
 import { openAiStrategy } from "./openai";
 import { openAiCompatibleStrategy } from "./openai-compatible";
 import { openRouterStrategy } from "./openrouter";
+import { orcaRouterStrategy } from "./orcarouter";
+import { requestyStrategy } from "./requesty";
 
 const schema = {
   name: "test_schema",
@@ -24,6 +29,54 @@ describe("provider adapters", () => {
   it("builds requests for each provider/mode path", () => {
     const cases = [
       {
+        name: "api-route-json_schema",
+        strategy: apiRouteStrategy,
+        args: {
+          mode: "json_schema" as const,
+          baseUrl: "https://global.api-route.com/v1",
+          apiKey: "route-test",
+          model: "gpt-6.1-sol",
+        },
+        expectedUrl: "https://global.api-route.com/v1/chat/completions",
+        expectedResponseFormat: "json_schema",
+      },
+      {
+        name: "atlascloud-json_schema",
+        strategy: atlasCloudStrategy,
+        args: {
+          mode: "json_schema" as const,
+          baseUrl: "https://api.atlascloud.ai",
+          apiKey: "x",
+          model: "deepseek-ai/deepseek-v3.2",
+        },
+        expectedUrl: "https://api.atlascloud.ai/v1/chat/completions",
+        expectedResponseFormat: "json_schema",
+      },
+      {
+        name: "litellm-json_schema",
+        strategy: liteLlmStrategy,
+        args: {
+          mode: "json_schema" as const,
+          baseUrl: "http://localhost:4000",
+          apiKey: "sk-virtual",
+          model: "claude-sonnet",
+        },
+        expectedUrl: "http://localhost:4000/v1/chat/completions",
+        expectedResponseFormat: "json_schema",
+      },
+      {
+        name: "litellm-trailing-v1-json_object",
+        strategy: liteLlmStrategy,
+        args: {
+          mode: "json_object" as const,
+          baseUrl: "http://litellm:4000/v1/",
+          apiKey: null,
+          model: "gpt-4.1-mini",
+        },
+        expectedUrl: "http://litellm:4000/v1/chat/completions",
+        expectedResponseFormat: "json_object",
+      },
+      {
         name: "openrouter-json_schema",
         strategy: openRouterStrategy,
         args: {
@@ -33,6 +86,30 @@ describe("provider adapters", () => {
           model: "model-a",
         },
         expectedUrl: "https://openrouter.ai/api/v1/chat/completions",
+        expectedResponseFormat: "json_schema",
+      },
+      {
+        name: "requesty-json_schema",
+        strategy: requestyStrategy,
+        args: {
+          mode: "json_schema" as const,
+          baseUrl: "https://router.requesty.ai/v1",
+          apiKey: "x",
+          model: "openai/gpt-4o-mini",
+        },
+        expectedUrl: "https://router.requesty.ai/v1/chat/completions",
+        expectedResponseFormat: "json_schema",
+      },
+      {
+        name: "orcarouter-json_schema",
+        strategy: orcaRouterStrategy,
+        args: {
+          mode: "json_schema" as const,
+          baseUrl: "https://api.orcarouter.ai/v1",
+          apiKey: "x",
+          model: "openai/gpt-4o-mini",
+        },
+        expectedUrl: "https://api.orcarouter.ai/v1/chat/completions",
         expectedResponseFormat: "json_schema",
       },
       {
@@ -184,6 +261,10 @@ describe("provider adapters", () => {
       choices: [{ message: { content: "ok" } }],
     };
     expect(openRouterStrategy.extractText(response)).toBe("ok");
+    expect(atlasCloudStrategy.extractText(response)).toBe("ok");
+    expect(liteLlmStrategy.extractText(response)).toBe("ok");
+    expect(orcaRouterStrategy.extractText(response)).toBe("ok");
+    expect(requestyStrategy.extractText(response)).toBe("ok");
     expect(glmStrategy.extractText(response)).toBe("ok");
     expect(lmStudioStrategy.extractText(response)).toBe("ok");
     expect(ollamaStrategy.extractText(response)).toBe("ok");
@@ -200,6 +281,44 @@ describe("provider adapters", () => {
     });
 
     expect(request.headers.Authorization).toBe("Bearer local-token");
+  });
+
+  it("sends the LiteLLM virtual key only when one is configured", () => {
+    const withKey = liteLlmStrategy.buildRequest({
+      mode: "none",
+      baseUrl: "http://localhost:4000",
+      apiKey: "sk-virtual",
+      model: "claude-sonnet",
+      messages,
+      jsonSchema: schema,
+    });
+    const keyless = liteLlmStrategy.buildRequest({
+      mode: "none",
+      baseUrl: "http://localhost:4000",
+      apiKey: null,
+      model: "claude-sonnet",
+      messages,
+      jsonSchema: schema,
+    });
+
+    expect(withKey.headers.Authorization).toBe("Bearer sk-virtual");
+    expect(keyless.headers.Authorization).toBeUndefined();
+    expect(liteLlmStrategy.requiresApiKey).toBe(false);
+  });
+
+  it("builds LiteLLM validation URLs with or without a trailing /v1", () => {
+    expect(
+      liteLlmStrategy.getValidationUrls({
+        baseUrl: "http://localhost:4000",
+        apiKey: null,
+      }),
+    ).toEqual(["http://localhost:4000/v1/models"]);
+    expect(
+      liteLlmStrategy.getValidationUrls({
+        baseUrl: "https://gateway.example.com/v1/",
+        apiKey: "x",
+      }),
+    ).toEqual(["https://gateway.example.com/v1/models"]);
   });
 
   it("builds validation URLs for GLM base URLs and endpoints", () => {
@@ -384,5 +503,55 @@ describe("provider adapters", () => {
         },
       },
     });
+  });
+
+  it("strips JSON Schema keywords Anthropic does not support", () => {
+    const request = anthropicStrategy.buildRequest({
+      mode: "json_schema",
+      baseUrl: "https://api.anthropic.com",
+      apiKey: "sk-ant",
+      model: "claude-sonnet-4-6",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: {
+        name: "job_brief",
+        schema: {
+          type: "object",
+          properties: {
+            they_want: {
+              type: "array",
+              maxItems: 6,
+              minItems: 1,
+              items: { type: "string", maxLength: 200 },
+            },
+            // A property legitimately named like a stripped keyword must survive.
+            format: { type: "string" },
+          },
+          required: ["they_want"],
+          additionalProperties: false,
+        },
+      },
+    });
+
+    const sentSchema = (
+      request.body as {
+        output_config: { format: { schema: Record<string, unknown> } };
+      }
+    ).output_config.format.schema;
+    const properties = sentSchema.properties as Record<
+      string,
+      Record<string, unknown>
+    >;
+
+    expect(properties.they_want).not.toHaveProperty("maxItems");
+    expect(properties.they_want).not.toHaveProperty("minItems");
+    expect(properties.they_want.items).not.toHaveProperty("maxLength");
+    // The nested array type and its items are still present.
+    expect(properties.they_want).toMatchObject({
+      type: "array",
+      items: { type: "string" },
+    });
+    // A property whose name collides with a stripped keyword is preserved.
+    expect(properties).toHaveProperty("format");
+    expect(properties.format).toMatchObject({ type: "string" });
   });
 });

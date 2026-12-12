@@ -169,6 +169,11 @@ export const createAppSettings = (
     default: "classic",
     override: null,
   },
+  pdfPaperSize: {
+    value: "auto",
+    default: "auto",
+    override: null,
+  },
   rxresumeBaseResumeId: null,
   ukvisajobsMaxJobs: { value: 50, default: 50, override: null },
   adzunaMaxJobsPerTerm: { value: 50, default: 50, override: null },
@@ -185,6 +190,26 @@ export const createAppSettings = (
   workplaceTypes: {
     value: ["remote", "hybrid", "onsite"],
     default: ["remote", "hybrid", "onsite"],
+    override: null,
+  },
+  onboardingProfileCompleted: {
+    value: false,
+    default: false,
+    override: null,
+  },
+  onboardingLlmCompleted: {
+    value: false,
+    default: false,
+    override: null,
+  },
+  onboardingResumeConfirmedSource: {
+    value: "",
+    default: "",
+    override: null,
+  },
+  onboardingLegacyMigrationPending: {
+    value: false,
+    default: false,
     override: null,
   },
   blockedCompanyKeywords: {
@@ -222,6 +247,14 @@ export const createAppSettings = (
     default: "",
     override: null,
   },
+  locationSearchMode: {
+    value: "radius",
+    default: "radius",
+    override: null,
+  },
+  locationLatitude: { value: null, default: null, override: null },
+  locationLongitude: { value: null, default: null, override: null },
+  locationRadiusMiles: { value: 50, default: 50, override: null },
   locationSearchScope: {
     value: "selected_only",
     default: "selected_only",

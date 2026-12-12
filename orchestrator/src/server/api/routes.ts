@@ -5,7 +5,9 @@
 import { Router } from "express";
 import { appStatusRouter } from "./routes/app-status";
 import { authRouter } from "./routes/auth";
+import { authSsoRouter } from "./routes/auth-sso";
 import { backupRouter } from "./routes/backup";
+import { billingRouter } from "./routes/billing";
 import { databaseRouter } from "./routes/database";
 import { demoRouter } from "./routes/demo";
 import { designResumeRouter } from "./routes/design-resume";
@@ -29,6 +31,7 @@ import { workspacesRouter } from "./routes/workspaces";
 export const apiRouter = Router();
 
 apiRouter.use("/app", appStatusRouter);
+apiRouter.use("/billing", billingRouter);
 apiRouter.use("/jobs", jobsRouter);
 apiRouter.use("/jobs/:id/chat", ghostwriterRouter);
 apiRouter.use("/demo", demoRouter);
@@ -46,6 +49,7 @@ apiRouter.use("/onboarding", onboardingRouter);
 apiRouter.use("/backups", backupRouter);
 apiRouter.use("/tracer-links", tracerLinksRouter);
 apiRouter.use("/workspaces", workspacesRouter);
+apiRouter.use("/auth/sso", authSsoRouter);
 apiRouter.use("/auth", authRouter);
 apiRouter.use("/workday", workdayRouter);
 apiRouter.use("/watchlist", watchlistRouter);

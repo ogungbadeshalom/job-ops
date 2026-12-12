@@ -13,6 +13,7 @@ import {
   extractPdfText,
   PdfTextExtractionError,
 } from "@server/services/document-text-extraction";
+import { ClaudeCliClient } from "@server/services/llm/claude-cli/client";
 import { CodexClient } from "@server/services/llm/codex/client";
 import { GeminiCliClient } from "@server/services/llm/gemini-cli/client";
 import type { JsonSchemaDefinition } from "@server/services/llm/types";
@@ -40,10 +41,14 @@ type SupportedImportMediaType =
 
 type SupportedRuntimeProvider =
   | "openai"
+  | "anthropic"
   | "openrouter"
+  | "orcarouter"
+  | "litellm"
   | "glm"
   | "gemini"
   | "gemini_cli"
+  | "claude_cli"
   | "codex"
   | "openai_compatible"
   | "ollama"
@@ -88,9 +93,15 @@ function schemaArrayOf(items: unknown) {
 
 const STRING_SCHEMA = { type: "string" };
 const NUMBER_SCHEMA = { type: "number" };
+const BOOLEAN_SCHEMA = { type: "boolean" };
 const URL_SCHEMA = strictSchemaObject({
   url: STRING_SCHEMA,
   label: STRING_SCHEMA,
+});
+const ITEM_URL_SCHEMA = strictSchemaObject({
+  url: STRING_SCHEMA,
+  label: STRING_SCHEMA,
+  inlineLink: BOOLEAN_SCHEMA,
 });
 
 function sectionSchema(itemSchema: unknown) {
@@ -128,7 +139,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
           strictSchemaObject({
             network: STRING_SCHEMA,
             username: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
           }),
         ),
         experience: sectionSchema(
@@ -137,7 +148,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
             position: STRING_SCHEMA,
             location: STRING_SCHEMA,
             period: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
             roles: schemaArrayOf(
               strictSchemaObject({
@@ -156,7 +167,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
             grade: STRING_SCHEMA,
             location: STRING_SCHEMA,
             period: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
           }),
         ),
@@ -164,7 +175,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
           strictSchemaObject({
             name: STRING_SCHEMA,
             period: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
           }),
         ),
@@ -196,7 +207,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
             title: STRING_SCHEMA,
             awarder: STRING_SCHEMA,
             date: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
           }),
         ),
@@ -205,7 +216,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
             title: STRING_SCHEMA,
             issuer: STRING_SCHEMA,
             date: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
           }),
         ),
@@ -214,7 +225,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
             title: STRING_SCHEMA,
             publisher: STRING_SCHEMA,
             date: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
           }),
         ),
@@ -223,7 +234,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
             organization: STRING_SCHEMA,
             location: STRING_SCHEMA,
             period: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             description: STRING_SCHEMA,
           }),
         ),
@@ -231,7 +242,7 @@ const DESIGN_RESUME_IMPORT_CODEX_JSON_SCHEMA: JsonSchemaDefinition = {
           strictSchemaObject({
             name: STRING_SCHEMA,
             position: STRING_SCHEMA,
-            website: URL_SCHEMA,
+            website: ITEM_URL_SCHEMA,
             phone: STRING_SCHEMA,
             description: STRING_SCHEMA,
           }),
@@ -272,6 +283,9 @@ const OPENAI_DEFAULT_TIMEOUT_MS = () =>
   getPositiveIntEnv("LLM_IMPORT_OPENAI_TIMEOUT_MS", 60_000);
 const OPENROUTER_DEFAULT_TIMEOUT_MS = () =>
   getPositiveIntEnv("LLM_IMPORT_OPENROUTER_TIMEOUT_MS", 90_000);
+const ANTHROPIC_DEFAULT_TIMEOUT_MS = () =>
+  getPositiveIntEnv("LLM_IMPORT_ANTHROPIC_TIMEOUT_MS", 90_000);
+const ANTHROPIC_IMPORT_MAX_TOKENS = 16_000;
 const GEMINI_DEFAULT_TIMEOUT_MS = () =>
   getPositiveIntEnv("LLM_IMPORT_GEMINI_TIMEOUT_MS", 90_000);
 const LOCAL_CHAT_COMPLETIONS_TIMEOUT_MS = () =>
@@ -335,10 +349,18 @@ function normalizeRuntimeProvider(
   if (normalized === "openrouter" || normalized === "open_router") {
     return "openrouter";
   }
+  if (normalized === "orcarouter" || normalized === "orca_router") {
+    return "orcarouter";
+  }
+  if (normalized === "litellm" || normalized === "litellm_proxy") {
+    return "litellm";
+  }
   const mapped = mapGlmProviderAlias(normalized ?? "");
   if (mapped === "glm") return "glm";
+  if (mapped === "anthropic" || mapped === "claude") return "anthropic";
   if (mapped === "gemini") return "gemini";
   if (mapped === "gemini_cli") return "gemini_cli";
+  if (mapped === "claude_cli") return "claude_cli";
   if (mapped === "codex") return "codex";
   if (mapped === "openai_compatible") return "openai_compatible";
   if (mapped === "ollama") return "ollama";
@@ -462,7 +484,13 @@ function appendVersionedPath(baseUrl: string, path: string): string {
 
 function resolveChatCompletionsUrl(
   baseUrlOrEndpoint: string,
-  provider: "openai_compatible" | "glm" | "ollama" | "lmstudio",
+  provider:
+    | "openai_compatible"
+    | "glm"
+    | "ollama"
+    | "lmstudio"
+    | "orcarouter"
+    | "litellm",
 ): string {
   const normalized = normalizeBaseUrlOrEndpoint(baseUrlOrEndpoint);
   if (
@@ -518,8 +546,7 @@ function buildUserPrompt(): string {
             icon: "",
             network: "",
             username: "",
-            website: { url: "", label: "" },
-            options: { showLinkInTitle: false },
+            website: { url: "", label: "", inlineLink: false },
           },
         ],
       },
@@ -535,10 +562,9 @@ function buildUserPrompt(): string {
             position: "",
             location: "",
             period: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
             roles: [],
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -556,9 +582,8 @@ function buildUserPrompt(): string {
             grade: "",
             location: "",
             period: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -572,9 +597,8 @@ function buildUserPrompt(): string {
             hidden: false,
             name: "",
             period: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -633,9 +657,8 @@ function buildUserPrompt(): string {
             title: "",
             awarder: "",
             date: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -650,9 +673,8 @@ function buildUserPrompt(): string {
             title: "",
             issuer: "",
             date: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -667,9 +689,8 @@ function buildUserPrompt(): string {
             title: "",
             publisher: "",
             date: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -684,9 +705,8 @@ function buildUserPrompt(): string {
             organization: "",
             location: "",
             period: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -700,10 +720,9 @@ function buildUserPrompt(): string {
             hidden: false,
             name: "",
             position: "",
-            website: { url: "", label: "" },
+            website: { url: "", label: "", inlineLink: false },
             phone: "",
             description: "",
-            options: { showLinkInTitle: false },
           },
         ],
       },
@@ -907,6 +926,17 @@ function extractChatCompletionText(response: unknown): string | null {
   return trimText(message?.content) || null;
 }
 
+function extractAnthropicText(response: unknown): string | null {
+  const content = asArray(asRecord(response)?.content);
+  const text = content
+    .map((part) => {
+      const record = asRecord(part);
+      return record?.type === "text" ? toText(record.text) : "";
+    })
+    .join("");
+  return text || null;
+}
+
 function extractGeminiText(response: unknown): string | null {
   const payload = asRecord(response);
   const candidates = asArray(payload?.candidates);
@@ -1104,7 +1134,7 @@ function parseReactiveResumeJsonFile(content: string): DesignResumeJson {
 }
 
 function buildCapabilityErrorMessage(provider: string): string {
-  return `Resume file import is not available for the current AI provider (${provider}). Connect OpenAI, OpenRouter, Gemini, Gemini (CLI), Codex, OpenAI-compatible, Ollama, or LM Studio to import resumes. PDF and DOCX files can be converted to plain text locally before extraction when native file upload is unavailable.`;
+  return `Resume file import is not available for the current AI provider (${provider}). Connect OpenAI, Anthropic, OpenRouter, OrcaRouter, Gemini, Gemini (CLI), Codex, OpenAI-compatible, Ollama, or LM Studio to import resumes. PDF and DOCX files can be converted to plain text locally before extraction when native file upload is unavailable.`;
 }
 
 function isFileCapabilityError(message: string): boolean {
@@ -1161,6 +1191,8 @@ function isTextOnlyImportProvider(provider: SupportedRuntimeProvider): boolean {
     provider === "glm" ||
     provider === "ollama" ||
     provider === "lmstudio" ||
+    provider === "orcarouter" ||
+    provider === "litellm" ||
     provider === "codex"
   );
 }
@@ -1168,7 +1200,9 @@ function isTextOnlyImportProvider(provider: SupportedRuntimeProvider): boolean {
 function providerRequiresApiKey(provider: SupportedRuntimeProvider): boolean {
   return (
     provider === "openai" ||
+    provider === "anthropic" ||
     provider === "openrouter" ||
+    provider === "orcarouter" ||
     provider === "gemini" ||
     provider === "glm"
   );
@@ -1185,6 +1219,7 @@ async function extractInitialDocumentText(input: {
   if (
     input.mediaType === "application/pdf" &&
     (input.provider === "gemini_cli" ||
+      input.provider === "claude_cli" ||
       isTextOnlyImportProvider(input.provider))
   ) {
     return extractResumePdfText(input.decoded);
@@ -1202,6 +1237,7 @@ function shouldFallbackToExtractedPdfText(input: {
     input.mediaType !== "application/pdf" ||
     input.documentText ||
     input.provider === "gemini_cli" ||
+    input.provider === "claude_cli" ||
     isTextOnlyImportProvider(input.provider)
   ) {
     return false;
@@ -1414,6 +1450,87 @@ async function extractWithOpenRouter(args: {
   );
 }
 
+async function extractWithAnthropic(args: {
+  apiKey: string;
+  baseUrl: string | null;
+  model: string;
+  mediaType: SupportedImportMediaType;
+  dataBase64: string;
+  documentText?: string | null;
+  fileName: string;
+  requestId: string | undefined;
+}): Promise<string> {
+  const url = joinUrl(
+    args.baseUrl || "https://api.anthropic.com",
+    "/v1/messages",
+  );
+  const response = await fetch(url, {
+    method: "POST",
+    headers: buildHeaders({
+      apiKey: args.apiKey,
+      provider: "anthropic",
+    }),
+    body: JSON.stringify({
+      model: args.model,
+      max_tokens: ANTHROPIC_IMPORT_MAX_TOKENS,
+      system: SYSTEM_PROMPT,
+      messages: [
+        {
+          role: "user",
+          content: args.documentText
+            ? [
+                {
+                  type: "text",
+                  text: buildDocumentTextPrompt(
+                    args.documentText,
+                    args.fileName,
+                    args.mediaType,
+                  ),
+                },
+              ]
+            : [
+                {
+                  type: "document",
+                  source: {
+                    type: "base64",
+                    media_type: args.mediaType,
+                    data: args.dataBase64,
+                  },
+                },
+                {
+                  type: "text",
+                  text: buildUserPrompt(),
+                },
+              ],
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(ANTHROPIC_DEFAULT_TIMEOUT_MS()),
+  });
+
+  if (!response.ok) {
+    const detail = parseErrorMessage(await getResponseDetail(response));
+    throw new AppError({
+      status: response.status >= 500 ? 502 : 503,
+      message: detail || `Anthropic returned ${response.status}.`,
+      details: {
+        provider: "anthropic",
+        model: args.model,
+        requestId: args.requestId ?? null,
+      },
+    });
+  }
+
+  const payload = await response.json();
+  const text = extractAnthropicText(payload);
+  if (!text) {
+    throw upstreamError(
+      "Anthropic returned an empty response for resume import.",
+    );
+  }
+  return text;
+}
+
 async function extractWithGemini(args: {
   apiKey: string;
   baseUrl: string | null;
@@ -1492,16 +1609,30 @@ async function extractWithGemini(args: {
 }
 
 function getDefaultChatCompletionsBaseUrl(
-  provider: "openai_compatible" | "glm" | "ollama" | "lmstudio",
+  provider:
+    | "openai_compatible"
+    | "glm"
+    | "ollama"
+    | "lmstudio"
+    | "orcarouter"
+    | "litellm",
 ): string {
   if (provider === "ollama") return "http://localhost:11434";
   if (provider === "lmstudio") return "http://localhost:1234";
   if (provider === "glm") return "https://api.z.ai/api/paas/v4";
+  if (provider === "orcarouter") return "https://api.orcarouter.ai/v1";
+  if (provider === "litellm") return "http://localhost:4000";
   return "https://api.openai.com";
 }
 
 async function extractWithTextChatCompletions(args: {
-  provider: "openai_compatible" | "glm" | "ollama" | "lmstudio";
+  provider:
+    | "openai_compatible"
+    | "glm"
+    | "ollama"
+    | "lmstudio"
+    | "orcarouter"
+    | "litellm";
   apiKey: string | null;
   baseUrl: string | null;
   model: string;
@@ -1612,6 +1743,54 @@ async function extractWithGeminiCli(args: {
   }
 }
 
+async function extractWithClaudeCli(args: {
+  model: string;
+  mediaType: SupportedImportMediaType;
+  fileName: string;
+  documentText: string;
+  requestId: string | undefined;
+}): Promise<string> {
+  const source: "DOCX" | "PDF" =
+    args.mediaType === "application/pdf" ? "PDF" : "DOCX";
+  const userContent = buildTextExtractPrompt(
+    args.documentText,
+    args.fileName,
+    source,
+  );
+  const client = new ClaudeCliClient();
+  try {
+    const { text } = await client.callJson({
+      model: args.model,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: userContent },
+      ],
+      jsonSchema: DESIGN_RESUME_IMPORT_CLI_JSON_SCHEMA,
+    });
+    if (!text?.trim()) {
+      throw upstreamError(
+        "Claude CLI returned an empty response for resume import.",
+      );
+    }
+    return text;
+  } catch (error) {
+    if (error instanceof AppError) {
+      throw error;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    throw upstreamError(
+      truncate(message, 500),
+      args.requestId
+        ? {
+            provider: "claude_cli",
+            model: args.model,
+            requestId: args.requestId,
+          }
+        : { provider: "claude_cli", model: args.model },
+    );
+  }
+}
+
 async function extractWithCodex(args: {
   model: string;
   mediaType: SupportedImportMediaType;
@@ -1706,6 +1885,21 @@ async function extractResumeFromProvider(args: {
       requestId: args.requestId,
     });
   }
+  if (args.provider === "claude_cli") {
+    const text = args.documentText?.trim();
+    if (!text) {
+      throw badRequest(
+        "Claude CLI resume import requires plain-text resume content (DOCX or extracted PDF text).",
+      );
+    }
+    return extractWithClaudeCli({
+      model: args.model,
+      mediaType: args.mediaType,
+      fileName: args.fileName,
+      documentText: text,
+      requestId: args.requestId,
+    });
+  }
   if (args.provider === "codex") {
     const text = args.documentText?.trim();
     if (!text) {
@@ -1727,11 +1921,16 @@ async function extractResumeFromProvider(args: {
   if (args.provider === "openrouter") {
     return extractWithOpenRouter(args);
   }
+  if (args.provider === "anthropic") {
+    return extractWithAnthropic(args);
+  }
   if (
     args.provider === "openai_compatible" ||
     args.provider === "glm" ||
     args.provider === "ollama" ||
-    args.provider === "lmstudio"
+    args.provider === "lmstudio" ||
+    args.provider === "orcarouter" ||
+    args.provider === "litellm"
   ) {
     const text = args.documentText?.trim();
     if (!text) {

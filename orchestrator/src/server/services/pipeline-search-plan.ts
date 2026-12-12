@@ -1,6 +1,7 @@
 import { logger } from "@infra/logger";
 import type { ExtractorRegistry } from "@server/extractors/registry";
 import { getExtractorRegistry } from "@server/extractors/registry";
+import { withHostedUsageReservation } from "@server/services/hosted-usage";
 import {
   createConfiguredLlmService,
   resolveLlmModel,
@@ -31,13 +32,15 @@ import type {
   PipelineSearchPlanResponse,
   PipelineSearchPresetConfig,
 } from "@shared/types";
+import {
+  MAX_PIPELINE_RUN_BUDGET,
+  MIN_PIPELINE_RUN_BUDGET,
+} from "@shared/types";
 import { normalizeSearchTerms } from "@shared/utils/search-terms";
 import type { JsonSchemaDefinition } from "./llm/types";
 
 const WORKPLACE_TYPE_VALUES = ["remote", "hybrid", "onsite"] as const;
 const PRESET_VALUES = ["fast", "balanced", "detailed", "custom"] as const;
-const MIN_RUN_BUDGET = 50;
-const MAX_RUN_BUDGET = 1000;
 const MAX_WARNINGS = 6;
 
 type WorkplaceType = (typeof WORKPLACE_TYPE_VALUES)[number];
@@ -347,6 +350,18 @@ export function normalizePipelineSearchPlanConfig(args: {
     currentConfig.sources,
     registry,
   );
+  const cityLocations = normalizeOptionalStrings(
+    candidate?.cityLocations,
+    currentConfig.cityLocations,
+    25,
+    100,
+  );
+  const locationMode =
+    candidate?.locationMode ??
+    (Array.isArray(candidate?.cityLocations) && cityLocations.length > 0
+      ? "cities"
+      : currentConfig.locationMode) ??
+    "cities";
   if (sourcesResult.removed.length > 0) {
     warnings.push(
       `Ignored unavailable sources: ${sourcesResult.removed.join(", ")}.`,
@@ -358,12 +373,12 @@ export function normalizePipelineSearchPlanConfig(args: {
       searchTerms.length > 0 ? searchTerms : currentConfig.searchTerms,
     sources: sourcesResult.sources,
     country: normalizeCountry(candidate?.country, currentConfig.country),
-    cityLocations: normalizeOptionalStrings(
-      candidate?.cityLocations,
-      currentConfig.cityLocations,
-      25,
-      100,
-    ),
+    cityLocations,
+    locationMode,
+    proximity:
+      locationMode === "cities"
+        ? null
+        : (candidate?.proximity ?? currentConfig.proximity ?? null),
     workplaceTypes,
     searchScope: normalizeLocationSearchScope(
       candidate?.searchScope ?? currentConfig.searchScope,
@@ -380,8 +395,8 @@ export function normalizePipelineSearchPlanConfig(args: {
     ),
     runBudget: clampNumber(
       candidate?.runBudget,
-      MIN_RUN_BUDGET,
-      MAX_RUN_BUDGET,
+      MIN_PIPELINE_RUN_BUDGET,
+      MAX_PIPELINE_RUN_BUDGET,
       currentConfig.runBudget,
     ),
     scoringInstructions: normalizeScoringInstructions(
@@ -427,7 +442,7 @@ function buildPrompt(args: {
     "- Convert explicit ranking preferences into scoringInstructions. Examples: salary floor, lower-score graduate programs, prioritize sponsorship, prefer backend API work.",
     "- Do not invent scoring preferences. If the user did not specify ranking preferences, keep current scoringInstructions.",
     "- Write summary in neutral product voice, not first person. Use wording like 'The search was updated...' or 'Search settings were updated...', never 'I updated...' or 'I have updated...'.",
-    "- Add warnings for assumptions, ignored requests, or source/location caveats.",
+    "- Add warnings only for ignored requests or assumptions that change the results. Prefer at most 3 warnings, each one short sentence under 120 characters. Use plain language and name the relevant review section (Roles, Location, Ranking preferences, Sources, Advanced settings). Never mention internal field names such as topN or selected_only, unchanged defaults, or repeat the settings summary.",
     "",
     "Available sources:",
     JSON.stringify(sourceOptions),
@@ -489,63 +504,74 @@ export async function planPipelineSearch(
 
   const resumeContext = await getResumeContext();
 
-  try {
-    const model = await resolveLlmModel("tailoring");
-    const llm = await createConfiguredLlmService("tailoring");
-    const result = await llm.callJson<SearchPlanModelResponse>({
-      model,
-      messages: [
-        {
-          role: "user",
-          content: buildPrompt({
-            prompt: input.prompt,
-            currentConfig: input.currentConfig,
-            runtimeSources,
-            resumeContext,
-          }),
-        },
-      ],
-      jsonSchema: SEARCH_PLAN_SCHEMA,
-    });
+  return withHostedUsageReservation({ action: "job_search" }, async () => {
+    try {
+      const model = await resolveLlmModel("tailoring");
+      const llm = await createConfiguredLlmService("tailoring");
+      const result = await llm.callJson<SearchPlanModelResponse>({
+        model,
+        messages: [
+          {
+            role: "user",
+            content: buildPrompt({
+              prompt: input.prompt,
+              currentConfig: input.currentConfig,
+              runtimeSources,
+              resumeContext,
+            }),
+          },
+        ],
+        jsonSchema: SEARCH_PLAN_SCHEMA,
+      });
 
-    if (!result.success) {
-      logger.warn(
-        "Pipeline search planning fell back after AI generation failed",
-        {
-          route: "POST /api/pipeline/search-plan",
-          error: result.error,
-        },
-      );
-      return fallbackResponse({
+      if (!result.success) {
+        logger.warn(
+          "Pipeline search planning fell back after AI generation failed",
+          {
+            route: "POST /api/pipeline/search-plan",
+            error: result.error,
+          },
+        );
+        return {
+          result: fallbackResponse({
+            currentConfig: input.currentConfig,
+            registry,
+            warning:
+              "AI planning was unavailable, so the current settings were kept.",
+          }),
+          usedUnits: 1,
+        };
+      }
+
+      const normalized = normalizePipelineSearchPlanConfig({
+        candidate: result.data?.config,
         currentConfig: input.currentConfig,
         registry,
-        warning:
-          "AI planning was unavailable, so the current settings were kept.",
+        initialWarnings: normalizeWarnings(result.data?.warnings),
       });
+
+      return {
+        result: {
+          config: normalized.config,
+          summary: normalizeSummary(result.data?.summary, "ai"),
+          warnings: normalized.warnings,
+          source: "ai",
+        },
+        usedUnits: 1,
+      };
+    } catch (error) {
+      logger.warn("Pipeline search planning fell back after unexpected error", {
+        route: "POST /api/pipeline/search-plan",
+        error,
+      });
+      return {
+        result: fallbackResponse({
+          currentConfig: input.currentConfig,
+          registry,
+          warning: "AI planning failed, so the current settings were kept.",
+        }),
+        usedUnits: 1,
+      };
     }
-
-    const normalized = normalizePipelineSearchPlanConfig({
-      candidate: result.data?.config,
-      currentConfig: input.currentConfig,
-      registry,
-      initialWarnings: normalizeWarnings(result.data?.warnings),
-    });
-
-    return {
-      config: normalized.config,
-      summary: normalizeSummary(result.data?.summary, "ai"),
-      warnings: normalized.warnings,
-      source: "ai",
-    };
-  } catch (error) {
-    logger.warn("Pipeline search planning fell back after unexpected error", {
-      route: "POST /api/pipeline/search-plan",
-      error,
-    });
-    return fallbackResponse({
-      currentConfig: input.currentConfig,
-      registry,
-      warning: "AI planning failed, so the current settings were kept.",
-    });
-  }
+  });
 }

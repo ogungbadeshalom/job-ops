@@ -31,6 +31,7 @@ import {
   isNull,
   lt,
   ne,
+  notExists,
   sql,
 } from "drizzle-orm";
 import { db, schema } from "../db/index";
@@ -552,9 +553,11 @@ async function tryInsertJob(input: CreateJobInput): Promise<Job | null> {
 export async function createJobs(input: CreateJobInput): Promise<Job>;
 export async function createJobs(
   inputs: CreateJobInput[],
+  onProgress?: (input: CreateJobInput, index: number, total: number) => void,
 ): Promise<{ created: number; skipped: number }>;
 export async function createJobs(
   inputOrInputs: CreateJobInput | CreateJobInput[],
+  onProgress?: (input: CreateJobInput, index: number, total: number) => void,
 ): Promise<Job | { created: number; skipped: number }> {
   if (!Array.isArray(inputOrInputs)) {
     const inserted = await tryInsertJob(inputOrInputs);
@@ -583,6 +586,7 @@ export async function createJobs(
 
   let created = 0;
   let skipped = 0;
+  let processed = 0;
 
   const uniqueUrls = Array.from(byUrl.keys());
   if (uniqueUrls.length === 0) {
@@ -596,6 +600,9 @@ export async function createJobs(
   const existingUrlSet = new Set(existingRows.map((row) => row.jobUrl));
 
   for (const { input, count } of byUrl.values()) {
+    processed += 1;
+    onProgress?.(input, processed, byUrl.size);
+
     if (existingUrlSet.has(input.jobUrl)) {
       skipped += count;
       continue;
@@ -812,6 +819,36 @@ export async function deleteJobsByStatus(status: JobStatus): Promise<number> {
     .where(and(jobsScopeFilter(), eq(jobs.status, status)))
     .run();
   return result.changes;
+}
+
+export async function deleteJob(
+  id: string,
+): Promise<"deleted" | "not_found" | "busy"> {
+  const runningChat = db
+    .select({ id: schema.jobChatRuns.id })
+    .from(schema.jobChatRuns)
+    .where(
+      and(
+        privateDataScopeFilter(schema.jobChatRuns),
+        eq(schema.jobChatRuns.jobId, jobs.id),
+        eq(schema.jobChatRuns.status, "running"),
+      ),
+    );
+  const result = await db
+    .delete(jobs)
+    .where(
+      and(
+        jobsScopeFilter(),
+        eq(jobs.id, id),
+        ne(jobs.status, "processing"),
+        eq(jobs.pdfRegenerating, false),
+        notExists(runningChat),
+      ),
+    )
+    .run();
+
+  if (result.changes > 0) return "deleted";
+  return (await getJobById(id)) ? "busy" : "not_found";
 }
 
 /**

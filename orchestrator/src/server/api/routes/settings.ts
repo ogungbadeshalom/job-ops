@@ -1,6 +1,7 @@
 import {
   AppError,
   badRequest,
+  forbidden,
   serviceUnavailable,
   statusToCode,
   unauthorized,
@@ -8,18 +9,23 @@ import {
 } from "@infra/errors";
 import { asyncRoute, fail, ok } from "@infra/http";
 import { logger } from "@infra/logger";
-import { getRequestId } from "@infra/request-context";
+import { getRequestId, isSystemAdmin } from "@infra/request-context";
+import { getJobOpsAppConfig } from "@server/config/app-mode";
 import { isDemoMode, sendDemoBlocked } from "@server/config/demo";
 import { getSetting } from "@server/repositories/settings";
+import { getCurrentAccountEntitlements } from "@server/services/account-entitlements";
 import { enqueueAutoPdfRegenerationForSettingsChanges } from "@server/services/auto-pdf-regeneration";
 import { setBackupSettings } from "@server/services/backup/index";
 import { getOriginalEnvValue } from "@server/services/envSettings";
+import { resetCodexSession } from "@server/services/llm/codex/client";
 import {
+  consumeCompletedCodexDeviceAuth,
   disconnectCodexAuth,
   getCodexDeviceAuthSnapshot,
   startCodexDeviceAuth,
 } from "@server/services/llm/codex/login";
 import { resolveLlmApiKey } from "@server/services/llm/credentials";
+import { isHostedLocalProvider } from "@server/services/llm/hosted-policy";
 import { LlmService } from "@server/services/llm/service";
 import { clearProfileCache } from "@server/services/profile";
 import {
@@ -51,6 +57,67 @@ const RXRESUME_SAVE_VALIDATION_KEYS: Array<keyof UpdateSettingsInput> = [
   "rxresumeUrl",
   "rxresumeApiKey",
 ];
+const LLM_SETTING_KEYS: Array<keyof UpdateSettingsInput> = [
+  "model",
+  "modelScorer",
+  "modelTailoring",
+  "modelProjectSelection",
+  "llmProvider",
+  "llmBaseUrl",
+  "llmApiKey",
+  "llmPurposeOverrides",
+  "llmPurposeApiKeys",
+];
+const CLI_PROVIDERS = new Set(["codex", "gemini_cli", "claude_cli"]);
+
+// These settings describe an individual search run. They are persisted in the
+// settings repository for extractor compatibility, but are not server-level
+// maintenance settings and must remain editable by authenticated non-admins.
+const NON_ADMIN_SEARCH_SETTING_KEYS = new Set<keyof UpdateSettingsInput>([
+  "searchTerms",
+  "workplaceTypes",
+  "locationSearchScope",
+  "locationMatchStrictness",
+  "locationSearchMode",
+  "locationLatitude",
+  "locationLongitude",
+  "locationRadiusMiles",
+  "jobspyResultsWanted",
+  "gradcrackerMaxJobsPerTerm",
+  "ukvisajobsMaxJobs",
+  "adzunaMaxJobsPerTerm",
+  "startupjobsMaxJobsPerTerm",
+  "jobindexMaxJobsPerTerm",
+  "seekMaxJobsPerTerm",
+  "naukriMaxJobsPerTerm",
+  "jobspyCountryIndeed",
+  "searchCities",
+  "jobspyLocation",
+]);
+
+function requireSystemAdmin(res: Response): boolean {
+  if (getJobOpsAppConfig().appMode === "hosted" || isSystemAdmin()) return true;
+  fail(res, forbidden("System admin access is required"));
+  return false;
+}
+
+function requireSystemAdminOrSearchSettings(
+  res: Response,
+  input: UpdateSettingsInput,
+): boolean {
+  if (
+    getJobOpsAppConfig().appMode === "hosted" ||
+    isSystemAdmin() ||
+    Object.keys(input).every((key) =>
+      NON_ADMIN_SEARCH_SETTING_KEYS.has(key as keyof UpdateSettingsInput),
+    )
+  ) {
+    return true;
+  }
+
+  fail(res, forbidden("System admin access is required"));
+  return false;
+}
 
 function hasInputKey<K extends keyof UpdateSettingsInput>(
   input: UpdateSettingsInput,
@@ -61,6 +128,45 @@ function hasInputKey<K extends keyof UpdateSettingsInput>(
 
 function shouldValidateRxResumeOnSave(input: UpdateSettingsInput): boolean {
   return RXRESUME_SAVE_VALIDATION_KEYS.some((key) => hasInputKey(input, key));
+}
+
+async function assertLlmSettingsEditable(): Promise<void> {
+  if (getJobOpsAppConfig().appMode !== "hosted") return;
+  if (!(await getCurrentAccountEntitlements()).userEditableLlmSettings) {
+    throw forbidden("This hosted account uses the included AI provider.");
+  }
+}
+
+function assertHostedProviderAllowed(
+  provider: string | null | undefined,
+): void {
+  if (getJobOpsAppConfig().appMode !== "hosted") return;
+  if (isHostedLocalProvider(provider)) {
+    throw forbidden(
+      "Local LLM providers are unavailable in hosted mode. Configure a supported hosted HTTPS provider.",
+    );
+  }
+  if (CLI_PROVIDERS.has(normalizeLlmProviderValue(provider) ?? "")) {
+    throw forbidden("CLI LLM providers are unavailable in hosted mode.");
+  }
+}
+
+function assertHostedBaseUrlAllowed(value: string | null | undefined): void {
+  if (getJobOpsAppConfig().appMode === "hosted" && value?.trim()) {
+    throw forbidden(
+      "Custom LLM base URLs are unavailable in hosted mode. Use a supported provider endpoint.",
+    );
+  }
+}
+
+function assertHostedLlmInputAllowed(input: UpdateSettingsInput): void {
+  if (getJobOpsAppConfig().appMode !== "hosted") return;
+  assertHostedProviderAllowed(input.llmProvider);
+  for (const override of Object.values(input.llmPurposeOverrides ?? {})) {
+    assertHostedProviderAllowed(override?.provider);
+    assertHostedBaseUrlAllowed(override?.baseUrl);
+  }
+  assertHostedBaseUrlAllowed(input.llmBaseUrl);
 }
 
 function isMissingRxResumeConfigValidationResult(input: {
@@ -116,6 +222,7 @@ function normalizeLlmProviderValue(
 function getDefaultValidationBaseUrl(
   provider: string | undefined,
 ): string | undefined {
+  if (provider === "litellm") return "http://localhost:4000";
   if (provider === "lmstudio") return "http://localhost:1234";
   if (provider === "ollama") return "http://localhost:11434";
   if (provider === "openai_compatible") return "https://api.openai.com";
@@ -187,6 +294,7 @@ async function resolveLlmConfig(input: {
   apiKey: string | null;
   baseUrl: string | undefined;
 }> {
+  const hostedMode = getJobOpsAppConfig().appMode === "hosted";
   const [storedApiKey, storedProvider, storedBaseUrl, storedPurposeApiKeys] =
     await Promise.all([
       getSetting("llmApiKey"),
@@ -203,9 +311,12 @@ async function resolveLlmConfig(input: {
     : null;
 
   const provider = normalizeLlmProviderValue(
-    input.provider?.trim() || storedProvider?.trim() || undefined,
+    input.provider?.trim() ||
+      storedProvider?.trim() ||
+      (hostedMode ? "openrouter" : undefined),
   );
   const usesBaseUrl =
+    provider === "litellm" ||
     provider === "lmstudio" ||
     provider === "ollama" ||
     provider === "glm" ||
@@ -215,12 +326,28 @@ async function resolveLlmConfig(input: {
   const baseUrl = usesBaseUrl
     ? hasExplicitBaseUrlOverride
       ? input.baseUrl?.trim() ||
-        getOriginalEnvValue("LLM_BASE_URL")?.trim() ||
+        (hostedMode
+          ? undefined
+          : getOriginalEnvValue("LLM_BASE_URL")?.trim()) ||
         getDefaultValidationBaseUrl(provider)
       : storedBaseUrl?.trim() ||
-        getOriginalEnvValue("LLM_BASE_URL")?.trim() ||
+        (hostedMode
+          ? undefined
+          : getOriginalEnvValue("LLM_BASE_URL")?.trim()) ||
         getDefaultValidationBaseUrl(provider)
     : undefined;
+  const userBaseUrl = hasExplicitBaseUrlOverride
+    ? input.baseUrl?.trim()
+    : storedBaseUrl?.trim();
+
+  const hasCustomUserBaseUrl =
+    Boolean(userBaseUrl) &&
+    userBaseUrl !== getDefaultValidationBaseUrl(provider);
+  if (hostedMode && (isHostedLocalProvider(provider) || hasCustomUserBaseUrl)) {
+    throw forbidden(
+      "Hosted LLM providers must use supported public provider endpoints.",
+    );
+  }
 
   return {
     provider,
@@ -228,6 +355,7 @@ async function resolveLlmConfig(input: {
       storedApiKey: input.apiKey ?? storedApiKey,
       purposeApiKey: storedPurposeApiKey,
       provider,
+      allowEnvironmentCredentials: !hostedMode,
     }),
     baseUrl,
   };
@@ -252,7 +380,17 @@ async function getCodexAuthResponseData(): Promise<{
   expiresAt: string | null;
   flowMessage: string | null;
 }> {
-  const flow = getCodexDeviceAuthSnapshot();
+  let flow = getCodexDeviceAuthSnapshot();
+  if (flow.status === "completed") {
+    const completedFlow = consumeCompletedCodexDeviceAuth();
+    if (completedFlow) {
+      await resetCodexSession();
+      clearCodexValidationCache();
+      flow = completedFlow;
+    } else {
+      flow = getCodexDeviceAuthSnapshot();
+    }
+  }
   const validation = flow.loginInProgress
     ? await getCachedCodexValidation()
     : await validateCodexCredentials();
@@ -300,6 +438,11 @@ settingsRouter.patch(
     }
 
     const input = updateSettingsSchema.parse(req.body);
+    if (!requireSystemAdminOrSearchSettings(res, input)) return;
+    if (LLM_SETTING_KEYS.some((key) => hasInputKey(input, key))) {
+      await assertLlmSettingsEditable();
+      assertHostedLlmInputAllowed(input);
+    }
     if (shouldValidateRxResumeOnSave(input)) {
       const validation = await validateRxResumeCredentials(
         buildRxResumeValidationOptions(input),
@@ -388,6 +531,8 @@ settingsRouter.post(
     const baseUrl =
       typeof req.body?.baseUrl === "string" ? req.body.baseUrl : undefined;
     const purpose = parseLlmPurpose(req.body?.purpose);
+    await assertLlmSettingsEditable();
+    assertHostedProviderAllowed(provider);
     const resolved = await resolveLlmConfig({
       provider,
       apiKey,
@@ -399,6 +544,8 @@ settingsRouter.post(
       provider: resolved.provider,
       apiKey: resolved.apiKey,
       baseUrl: resolved.baseUrl,
+      allowEnvironmentCredentials: getJobOpsAppConfig().appMode !== "hosted",
+      allowCliProviders: getJobOpsAppConfig().appMode !== "hosted",
     });
 
     try {
@@ -430,6 +577,11 @@ settingsRouter.post(
 settingsRouter.get(
   "/codex-auth",
   asyncRoute(async (_req: Request, res: Response) => {
+    if (getJobOpsAppConfig().appMode === "hosted") {
+      throw forbidden(
+        "Codex CLI authentication is unavailable in hosted mode.",
+      );
+    }
     const data = await getCodexAuthResponseData();
     ok(res, data);
   }),
@@ -438,12 +590,19 @@ settingsRouter.get(
 settingsRouter.post(
   "/codex-auth/start",
   asyncRoute(async (req: Request, res: Response) => {
+    if (!requireSystemAdmin(res)) return;
+
     if (isDemoMode()) {
       fail(
         res,
         serviceUnavailable("Codex sign-in is disabled in the public demo."),
       );
       return;
+    }
+    if (getJobOpsAppConfig().appMode === "hosted") {
+      throw forbidden(
+        "Codex CLI authentication is unavailable in hosted mode.",
+      );
     }
 
     const forceRestart = req.body?.forceRestart === true;
@@ -471,6 +630,8 @@ settingsRouter.post(
 settingsRouter.post(
   "/codex-auth/disconnect",
   asyncRoute(async (_req: Request, res: Response) => {
+    if (!requireSystemAdmin(res)) return;
+
     if (isDemoMode()) {
       return sendDemoBlocked(
         res,
@@ -478,9 +639,16 @@ settingsRouter.post(
         { route: "POST /api/settings/codex-auth/disconnect" },
       );
     }
+    if (getJobOpsAppConfig().appMode === "hosted") {
+      throw forbidden(
+        "Codex CLI authentication is unavailable in hosted mode.",
+      );
+    }
 
     try {
       await disconnectCodexAuth();
+      await resetCodexSession();
+      await applySettingsUpdates({ onboardingLlmCompleted: false });
       clearCodexValidationCache();
       const data = await getCodexAuthResponseData();
       ok(res, data);

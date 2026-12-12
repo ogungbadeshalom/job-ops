@@ -10,7 +10,10 @@ import {
   hydrateWatchlistSelectedSources,
   withWatchlistSourceTimeout,
 } from "@server/watchlist/results";
-import type { WatchlistResultsResponse } from "@shared/types";
+import {
+  MAX_WATCHLIST_SOURCES,
+  type WatchlistResultsResponse,
+} from "@shared/types";
 import { type Request, type Response, Router } from "express";
 import { z } from "zod";
 
@@ -29,7 +32,7 @@ const watchlistCheckSchema = z.object({
         sourceJobIds: z.array(z.string().trim().min(1).max(500)).max(200),
       }),
     )
-    .max(20),
+    .max(MAX_WATCHLIST_SOURCES),
 });
 
 const updateWatchlistSelectionsSchema = z.object({
@@ -48,7 +51,7 @@ const updateWatchlistSelectionsSchema = z.object({
         careersUrl: z.string().trim().url().max(2000),
       }),
     )
-    .max(10),
+    .max(MAX_WATCHLIST_SOURCES),
 });
 
 const watchlistSourceJobSchema = z.object({
@@ -276,9 +279,15 @@ watchlistRouter.put(
       );
     }
 
-    const catalogSources = await listCareerBoardSources();
+    const [catalogSources, savedSources] = await Promise.all([
+      listCareerBoardSources(),
+      watchlistRepo.listWatchlistSelectedSources(),
+    ]);
     const catalogSourcesById = new Map(
       catalogSources.map((source) => [source.id, source]),
+    );
+    const savedSourcesByUrl = new Map(
+      savedSources.map((source) => [source.careersUrl, source]),
     );
     const normalizedSelections = [];
     const seenUrls = new Set<string>();
@@ -349,8 +358,26 @@ watchlistRouter.put(
         );
       }
 
+      const savedSource = savedSourcesByUrl.get(normalizedUrl);
+      if (
+        selection.sourceType === "ashby" &&
+        savedSource?.sourceType === selection.sourceType &&
+        savedSource.isCustom
+      ) {
+        normalizedSelections.push({
+          catalogSourceId: null,
+          sourceType: savedSource.sourceType,
+          label:
+            selection.label && selection.label !== normalizedUrl
+              ? selection.label
+              : savedSource.label,
+          careersUrl: savedSource.careersUrl,
+        });
+        continue;
+      }
+
       try {
-        const normalized = adapter.normalizeCustomSelection({
+        const normalized = await adapter.normalizeCustomSelection({
           label: selection.label,
           careersUrl: normalizedUrl,
         });
@@ -371,6 +398,16 @@ watchlistRouter.put(
           ),
         );
       }
+    }
+
+    if (
+      new Set(normalizedSelections.map((selection) => selection.careersUrl))
+        .size !== normalizedSelections.length
+    ) {
+      return fail(
+        res,
+        unprocessableEntity("Duplicate watchlist sources are not allowed"),
+      );
     }
 
     const selectedSources = await watchlistRepo.replaceWatchlistSelectedSources(

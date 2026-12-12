@@ -1,4 +1,5 @@
 import { TokenizedInput } from "@client/pages/orchestrator/TokenizedInput";
+import { resolveResumeProjectSelection } from "@shared/resume-projects";
 import type {
   ResumeProjectCatalogItem,
   ResumeProjectsSettings,
@@ -15,7 +16,7 @@ import {
   Undo2,
 } from "lucide-react";
 import type React from "react";
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Tip } from "@/client/components/Tip";
 import {
   Accordion,
@@ -28,6 +29,13 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { cn } from "@/lib/utils";
 import { ProjectSelector } from "../discovered-panel/ProjectSelector";
 import type { EditableSkillGroup } from "../tailoring-utils";
+import {
+  applySummaryTextareaHeight,
+  formatTextCount,
+  shouldPreserveManualHeight,
+  TAILOR_TEXTAREA_MIN_HEIGHT_PX,
+  type TextCountMode,
+} from "./summary-text-metrics";
 
 interface TailoringSectionsProps {
   catalog: ResumeProjectCatalogItem[];
@@ -44,11 +52,13 @@ interface TailoringSectionsProps {
   tracerEnableBlockedReason: string | null;
   tracerReadinessChecking?: boolean;
   generatingSection: "summary" | "headline" | "skills" | null;
+  isGeneratingProjects: boolean;
   openSkillGroupId: string;
   disableInputs: boolean;
   onGenerateSummary: () => void;
   onGenerateHeadline: () => void;
   onGenerateSkills: () => void;
+  onGenerateProjects: () => void;
   onSummaryChange: (value: string) => void;
   onHeadlineChange: (value: string) => void;
   onUndoSummary: () => void;
@@ -90,10 +100,7 @@ type NoSelectedProjectsReason =
   | "settings-loading"
   | "no-projects"
   | "no-project-slots"
-  | "no-available-slots"
-  | "no-ai-selectable-projects"
-  | "selection-empty"
-  | "unknown";
+  | "selection-empty";
 
 type NoSelectedProjectsInfoCopy = {
   reason: NoSelectedProjectsReason;
@@ -170,8 +177,6 @@ export function getNoSelectedProjectsInfo(args: {
   resumeProjectsSettings?: ResumeProjectsSettings | null;
   isResumeProjectsSettingsLoading?: boolean;
 }): NoSelectedProjectsInfoCopy | null {
-  if (args.selectedIds.size > 0) return null;
-
   if (args.isCatalogLoading) {
     return {
       reason: "projects-loading",
@@ -202,48 +207,25 @@ export function getNoSelectedProjectsInfo(args: {
   const settings = args.resumeProjectsSettings;
   if (!settings) {
     return {
-      reason: "unknown",
-      title: "No projects selected",
-      description:
-        "No projects are saved for this job yet. The generated PDF will not include tailored project choices until you select projects below or run automatic generation again.",
+      reason: "settings-loading",
+      title: "Project settings are still loading",
+      description: "Project choices will appear when settings finish loading.",
     };
   }
 
-  const catalogIds = new Set(args.catalog.map((project) => project.id));
-  const lockedProjectIds = settings.lockedProjectIds.filter((id) =>
-    catalogIds.has(id),
-  );
-  const lockedSet = new Set(lockedProjectIds);
-  const aiSelectableProjectIds = settings.aiSelectableProjectIds
-    .filter((id) => catalogIds.has(id))
-    .filter((id) => !lockedSet.has(id));
-  const maxProjects = Math.max(0, Math.floor(settings.maxProjects));
-  const availableSlots = Math.max(0, maxProjects - lockedProjectIds.length);
+  const resolution = resolveResumeProjectSelection({
+    catalog: args.catalog,
+    resumeProjects: settings,
+    selectedProjectIds: [...args.selectedIds],
+  });
+  if (resolution.effectiveSelectedIds.length > 0) return null;
 
-  if (maxProjects === 0) {
+  if (resolution.targetCount === 0) {
     return {
       reason: "no-project-slots",
       title: "No project slots available",
       description:
-        "Project settings currently allow 0 projects. Increase the max project count or select projects manually before generating the PDF.",
-    };
-  }
-
-  if (availableSlots === 0) {
-    return {
-      reason: "no-available-slots",
-      title: "No AI selection slots available",
-      description:
-        "Your max project count is already filled by must-include projects, so automatic selection cannot add more projects. Select projects manually or adjust the max project count.",
-    };
-  }
-
-  if (aiSelectableProjectIds.length === 0) {
-    return {
-      reason: "no-ai-selectable-projects",
-      title: "No AI-selectable projects",
-      description:
-        "Your resume has projects, but none are available for automatic selection. Select projects manually here, or mark projects as AI-selectable in resume project settings.",
+        "Project settings currently allow 0 projects. Increase the target to include projects.",
     };
   }
 
@@ -251,7 +233,9 @@ export function getNoSelectedProjectsInfo(args: {
     reason: "selection-empty",
     title: "No projects selected",
     description:
-      "Automatic tailoring created the draft, but no projects were selected for this job. Choose the projects to include below before generating the PDF.",
+      resolution.aiSelectableIds.length === 0
+        ? "No projects are marked Must include or AI can select in Settings."
+        : "Choose projects below or use Pick again with AI.",
   };
 }
 
@@ -333,11 +317,13 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
   tracerEnableBlockedReason,
   tracerReadinessChecking = false,
   generatingSection,
+  isGeneratingProjects,
   openSkillGroupId,
   disableInputs,
   onGenerateSummary,
   onGenerateHeadline,
   onGenerateSkills,
+  onGenerateProjects,
   onSummaryChange,
   onHeadlineChange,
   onUndoSummary,
@@ -364,6 +350,12 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
   const [keywordDrafts, setKeywordDrafts] = useState<Record<string, string>>(
     {},
   );
+  const [summaryCountMode, setSummaryCountMode] =
+    useState<TextCountMode>("words");
+  const summaryFocusedRef = useRef(false);
+  const summaryTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const summaryAutoHeightRef = useRef<number | null>(null);
+  const summaryResizeObserverRef = useRef<ResizeObserver | null>(null);
   const tracerToggleDisabled =
     disableInputs || (!tracerLinksEnabled && tracerEnableBlocked);
   const generateTooltip = "Generate";
@@ -375,7 +367,21 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
       : skillsDraft.some(skillGroupNeedsReview)
         ? "review"
         : "ready";
-  const projectsState: SectionState = selectedIds.size > 0 ? "ready" : "none";
+  const projectResolution = useMemo(
+    () =>
+      resumeProjectsSettings
+        ? resolveResumeProjectSelection({
+            catalog,
+            resumeProjects: resumeProjectsSettings,
+            selectedProjectIds: [...selectedIds],
+          })
+        : null,
+    [catalog, resumeProjectsSettings, selectedIds],
+  );
+  const selectedProjectCount =
+    projectResolution?.effectiveSelectedIds.length ?? 0;
+  const projectsState: SectionState =
+    selectedProjectCount > 0 ? "ready" : "none";
   const noSelectedProjectsInfo = getNoSelectedProjectsInfo({
     catalog,
     isCatalogLoading,
@@ -383,6 +389,51 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
     resumeProjectsSettings,
     isResumeProjectsSettingsLoading,
   });
+  const syncSummaryTextareaHeight = useCallback(() => {
+    const textarea = summaryTextareaRef.current;
+    if (!textarea) return;
+    if (
+      summaryAutoHeightRef.current !== null &&
+      shouldPreserveManualHeight(
+        summaryAutoHeightRef.current,
+        Number.parseFloat(textarea.style.height),
+      )
+    ) {
+      return;
+    }
+    // While focused, keep trailing blank lines so Enter can grow the box.
+    summaryAutoHeightRef.current = applySummaryTextareaHeight(
+      textarea,
+      !summaryFocusedRef.current,
+    );
+  }, []);
+
+  const setSummaryTextareaRef = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      summaryResizeObserverRef.current?.disconnect();
+      summaryResizeObserverRef.current = null;
+      summaryTextareaRef.current = node;
+      summaryAutoHeightRef.current = null;
+      if (!node) return;
+      // Accordion remounts the field without changing `summary`, so measure here.
+      syncSummaryTextareaHeight();
+      if (typeof ResizeObserver === "undefined") return;
+      let lastWidth = node.clientWidth;
+      const observer = new ResizeObserver(() => {
+        if (node.clientWidth === lastWidth) return;
+        lastWidth = node.clientWidth;
+        syncSummaryTextareaHeight();
+      });
+      observer.observe(node);
+      summaryResizeObserverRef.current = observer;
+    },
+    [syncSummaryTextareaHeight],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: summary is the intentional trigger
+  useLayoutEffect(() => {
+    syncSummaryTextareaHeight();
+  }, [summary, syncSummaryTextareaHeight]);
 
   return (
     <Accordion type="multiple" className="space-y-2">
@@ -443,17 +494,55 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
               </Button>
             </Tip>
           </div>
-          <label htmlFor="tailor-summary-edit" className="sr-only">
-            Tailored Summary
-          </label>
-          <textarea
-            id="tailor-summary-edit"
-            className={`${inputClass} min-h-[120px]`}
-            value={summary}
-            onChange={(event) => onSummaryChange(event.target.value)}
-            placeholder="Write a tailored summary for this role, or generate with AI..."
-            disabled={disableInputs}
-          />
+          <div className="relative">
+            <Tip
+              asChild
+              clickBehavior="none"
+              content={
+                summaryCountMode === "words"
+                  ? "Toggle to characters"
+                  : "Toggle to words"
+              }
+            >
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className={cn(
+                  actionButtonClass,
+                  "absolute right-1.5 top-1.5 z-10 h-auto border-0 bg-background/80 px-1 py-0.5 tabular-nums shadow-none underline-offset-2 hover:underline",
+                )}
+                onClick={() =>
+                  setSummaryCountMode((current) =>
+                    current === "words" ? "characters" : "words",
+                  )
+                }
+              >
+                {formatTextCount(summary, summaryCountMode)}
+              </Button>
+            </Tip>
+            <label htmlFor="tailor-summary-edit" className="sr-only">
+              Tailored Summary
+            </label>
+            <textarea
+              id="tailor-summary-edit"
+              ref={setSummaryTextareaRef}
+              className={`${inputClass} resize-y overflow-y-auto pt-7`}
+              style={{ minHeight: TAILOR_TEXTAREA_MIN_HEIGHT_PX }}
+              value={summary}
+              onChange={(event) => onSummaryChange(event.target.value)}
+              onFocus={() => {
+                summaryFocusedRef.current = true;
+                syncSummaryTextareaHeight();
+              }}
+              onBlur={() => {
+                summaryFocusedRef.current = false;
+                syncSummaryTextareaHeight();
+              }}
+              placeholder="Write a tailored summary for this role, or generate with AI..."
+              disabled={disableInputs}
+            />
+          </div>
         </AccordionContent>
       </AccordionItem>
 
@@ -710,7 +799,9 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
               title="Selected Projects"
               state={projectsState}
               badgeLabel={
-                selectedIds.size > 0 ? String(selectedIds.size) : undefined
+                selectedProjectCount > 0
+                  ? String(selectedProjectCount)
+                  : undefined
               }
               badgeAdornment={
                 noSelectedProjectsInfo ? (
@@ -720,13 +811,33 @@ export const TailoringSections: React.FC<TailoringSectionsProps> = ({
             />
           </AccordionTrigger>
           <AccordionContent className="px-3 pb-3 pt-3">
-            <ProjectSelector
-              catalog={catalog}
-              selectedIds={selectedIds}
-              onToggle={onToggleProject}
-              maxProjects={3}
-              disabled={disableInputs}
-            />
+            {projectResolution ? (
+              <>
+                <div className="mb-2 flex justify-end">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className={actionButtonClass}
+                    onClick={onGenerateProjects}
+                    disabled={disableInputs}
+                  >
+                    <Sparkles className="mr-1 h-3.5 w-3.5" />
+                    {isGeneratingProjects ? "Picking..." : "Pick again with AI"}
+                  </Button>
+                </div>
+                <ProjectSelector
+                  catalog={catalog}
+                  resolution={projectResolution}
+                  onToggle={onToggleProject}
+                  disabled={disableInputs}
+                />
+              </>
+            ) : (
+              <p className="py-3 text-xs text-muted-foreground">
+                Project settings are still loading.
+              </p>
+            )}
           </AccordionContent>
         </AccordionItem>
       )}

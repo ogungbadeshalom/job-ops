@@ -3,15 +3,32 @@ import type { PipelineSearchPresetConfig } from "@shared/types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startServer, stopServer } from "./test-utils";
 
-const { mockCallJson } = vi.hoisted(() => ({
-  mockCallJson: vi.fn(),
-}));
+const { mockCallJson, mockResolveCountryAtPoint, mockResolveNearbyPlaceNames } =
+  vi.hoisted(() => ({
+    mockCallJson: vi.fn(),
+    mockResolveCountryAtPoint: vi.fn().mockResolvedValue("united kingdom"),
+    mockResolveNearbyPlaceNames: vi
+      .fn()
+      .mockResolvedValue(["Leeds", "Bradford"]),
+  }));
 
 vi.mock("@server/services/modelSelection", () => ({
   resolveLlmModel: vi.fn().mockResolvedValue("test-model"),
   createConfiguredLlmService: vi.fn().mockResolvedValue({
     callJson: mockCallJson,
   }),
+}));
+
+vi.mock("@server/services/proximity-search", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@server/services/proximity-search")
+  >()),
+  resolveCountryAtPoint: mockResolveCountryAtPoint,
+  resolveNearbyPlaceNames: mockResolveNearbyPlaceNames,
+}));
+
+vi.mock("browser-utils", () => ({
+  solveChallenge: vi.fn(),
 }));
 
 describe.sequential("Pipeline API routes", () => {
@@ -35,6 +52,53 @@ describe.sequential("Pipeline API routes", () => {
     expect(body.ok).toBe(true);
     expect(body.data.isRunning).toBe(false);
     expect(body.data.lastRun).toBeNull();
+  });
+
+  it("detects the country at a selected map point", async () => {
+    const res = await fetch(`${baseUrl}/api/pipeline/location-country`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ latitude: 53.8, longitude: -1.55 }),
+    });
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({
+      ok: true,
+      data: { country: "united kingdom" },
+    });
+    expect(mockResolveCountryAtPoint).toHaveBeenCalledWith({
+      latitude: 53.8,
+      longitude: -1.55,
+    });
+
+    const invalidRes = await fetch(`${baseUrl}/api/pipeline/location-country`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ latitude: 100, longitude: -1.55 }),
+    });
+    expect(invalidRes.status).toBe(400);
+  });
+
+  it("previews named locations in a selected map area", async () => {
+    const proximity = {
+      latitude: 53.8,
+      longitude: -1.55,
+      radiusMiles: 25,
+    };
+    const res = await fetch(`${baseUrl}/api/pipeline/location-area-preview`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(proximity),
+    });
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({
+      ok: true,
+      data: { locations: ["Leeds", "Bradford"] },
+    });
+    expect(mockResolveNearbyPlaceNames).toHaveBeenCalledWith(proximity);
   });
 
   it("returns the current pipeline progress snapshot in the API envelope", async () => {
@@ -123,6 +187,8 @@ describe.sequential("Pipeline API routes", () => {
       sources: ["linkedin"],
       country: "united kingdom",
       cityLocations: ["London"],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -148,7 +214,10 @@ describe.sequential("Pipeline API routes", () => {
       expect.objectContaining({
         id: expect.any(String),
         name: "London backend",
-        config,
+        config: {
+          ...config,
+          runBudget: 300,
+        },
         lastUsedAt: null,
       }),
     );
@@ -314,6 +383,8 @@ describe.sequential("Pipeline API routes", () => {
       sources: ["linkedin"],
       country: "united kingdom",
       cityLocations: ["London"],
+      locationMode: "cities",
+      proximity: null,
       workplaceTypes: ["remote", "hybrid"],
       searchScope: "selected_only",
       matchStrictness: "exact_only",
@@ -344,7 +415,10 @@ describe.sequential("Pipeline API routes", () => {
     expect(body.data).toEqual(
       expect.objectContaining({
         source: "fallback",
-        config: currentConfig,
+        config: {
+          ...currentConfig,
+          runBudget: 300,
+        },
       }),
     );
     expect(JSON.stringify(body)).not.toContain("super secret prompt");
@@ -670,6 +744,7 @@ describe.sequential("Pipeline API routes", () => {
         minSuitabilityScore: 65,
         sources: ["gradcracker"],
         scoringInstructions: "Prefer backend API roles above GBP 60k.",
+        runBudget: 300,
         locationIntent: expect.objectContaining({
           selectedCountry: "united kingdom",
           country: "united kingdom",
@@ -691,6 +766,7 @@ describe.sequential("Pipeline API routes", () => {
         selected_sources: "gradcracker",
         top_n: 5,
         min_suitability_score: 65,
+        run_budget: 300,
         country: "united kingdom",
         has_city_locations: true,
         search_terms_count: 1,
@@ -972,6 +1048,35 @@ describe.sequential("Pipeline API routes", () => {
     expect(ensureChallengeViewer).toHaveBeenCalledTimes(1);
   });
 
+  it("serves a persistent completion page after the viewer disconnects", async () => {
+    const res = await fetch(`${baseUrl}/challenge-viewer/solved`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(html).toContain("Challenge solved");
+    expect(html).toContain("return to Job Ops");
+    expect(html).not.toContain("websockify");
+  });
+
+  it("keeps another workspace from starting a solve on a busy viewer", async () => {
+    const viewer = await import("@server/services/challenge-viewer");
+    vi.mocked(viewer.ensureChallengeViewer).mockResolvedValueOnce({
+      available: true,
+    });
+    vi.mocked(viewer.createChallengeViewerSession).mockReturnValueOnce(null);
+
+    const res = await fetch(`${baseUrl}/api/pipeline/challenge-viewer`, {
+      method: "POST",
+    });
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({
+      ok: false,
+      error: { code: "CONFLICT" },
+    });
+  });
+
   it("rejects solve-challenge with invalid payload", async () => {
     const res = await fetch(`${baseUrl}/api/pipeline/solve-challenge`, {
       method: "POST",
@@ -992,6 +1097,246 @@ describe.sequential("Pipeline API routes", () => {
     const body = await res.json();
     expect(res.status).toBe(404);
     expect(body.ok).toBe(false);
+  });
+
+  it("solves Hiring Cafe through its existing browser page without a cookie", async () => {
+    const pipeline = await import("@server/pipeline/index");
+    const browser = await import("@server/services/hiring-cafe-browser");
+    const viewer = await import("@server/services/challenge-viewer");
+    const url = "https://hiringcafe.com/job/req-1";
+    vi.mocked(pipeline.getPendingChallenges).mockReturnValueOnce([
+      {
+        extractorId: "hiringcafe",
+        extractorName: "Hiring Cafe",
+        url,
+        sources: ["hiringcafe"],
+      },
+    ]);
+    vi.mocked(pipeline.beginPipelineChallengeSolve).mockReturnValueOnce(
+      vi.fn(),
+    );
+    vi.mocked(pipeline.resolvePipelineChallenge).mockReturnValueOnce({
+      resolved: true,
+      remaining: 0,
+    });
+    vi.mocked(viewer.ensureChallengeViewer).mockResolvedValueOnce({
+      available: true,
+    });
+    vi.mocked(browser.hasHiringCafeBrowserChallenge)
+      .mockReturnValueOnce(true)
+      .mockReturnValueOnce(true);
+    vi.mocked(browser.waitForHiringCafeBrowserChallenge).mockResolvedValueOnce(
+      "clear",
+    );
+
+    const res = await fetch(`${baseUrl}/api/pipeline/solve-challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ extractorId: "hiringcafe" }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      data: { status: "solved", cookiesSaved: 0 },
+    });
+    expect(browser.waitForHiringCafeBrowserChallenge).toHaveBeenCalledWith(
+      expect.any(String),
+      url,
+      5 * 60 * 1000,
+    );
+    expect(browser.hasHiringCafeBrowserChallenge).toHaveBeenCalledWith(
+      expect.any(String),
+      url,
+    );
+    expect(pipeline.resolvePipelineChallenge).toHaveBeenCalledWith(
+      "hiringcafe",
+    );
+  });
+
+  it("answers cancelled when the source is cancelled mid-solve on the generic path", async () => {
+    const pipeline = await import("@server/pipeline/index");
+    const viewer = await import("@server/services/challenge-viewer");
+    const browserUtils = await import("browser-utils");
+    let solveAbort: AbortController | undefined;
+    vi.mocked(pipeline.getPendingChallenges).mockReturnValueOnce([
+      {
+        extractorId: "gradcracker",
+        extractorName: "Gradcracker",
+        url: "https://www.gradcracker.com/search",
+        sources: ["gradcracker"],
+      },
+    ]);
+    vi.mocked(pipeline.beginPipelineChallengeSolve).mockImplementationOnce(
+      (_extractorId, abortController) => {
+        solveAbort = abortController;
+        return vi.fn();
+      },
+    );
+    vi.mocked(viewer.ensureChallengeViewer).mockResolvedValueOnce({
+      available: true,
+    });
+    vi.mocked(browserUtils.solveChallenge).mockImplementationOnce(async () => {
+      solveAbort?.abort();
+      // Timeout on paper, but the aborted signal must take priority.
+      return { status: "timeout" };
+    });
+
+    const res = await fetch(`${baseUrl}/api/pipeline/solve-challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ extractorId: "gradcracker" }),
+    });
+
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({
+      ok: true,
+      data: { status: "cancelled", extractorId: "gradcracker" },
+    });
+    expect(pipeline.resolvePipelineChallenge).not.toHaveBeenCalled();
+  });
+
+  it("answers cancelled without waiting when the source is cancelled during the Hiring Cafe page read", async () => {
+    const pipeline = await import("@server/pipeline/index");
+    const browser = await import("@server/services/hiring-cafe-browser");
+    const viewer = await import("@server/services/challenge-viewer");
+    const url = "https://hiringcafe.com/job/req-1";
+    let solveAbort: AbortController | undefined;
+    vi.mocked(pipeline.getPendingChallenges).mockReturnValueOnce([
+      {
+        extractorId: "hiringcafe",
+        extractorName: "Hiring Cafe",
+        url,
+        sources: ["hiringcafe"],
+      },
+    ]);
+    vi.mocked(pipeline.beginPipelineChallengeSolve).mockImplementationOnce(
+      (_extractorId, abortController) => {
+        solveAbort = abortController;
+        return vi.fn();
+      },
+    );
+    vi.mocked(viewer.ensureChallengeViewer).mockResolvedValueOnce({
+      available: true,
+    });
+    vi.mocked(browser.hasHiringCafeBrowserChallenge)
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    vi.mocked(browser.readHiringCafeBrowserPage).mockImplementationOnce(
+      async () => {
+        solveAbort?.abort();
+        return { status: 403, html: "<html></html>", challenged: true };
+      },
+    );
+
+    const res = await fetch(`${baseUrl}/api/pipeline/solve-challenge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ extractorId: "hiringcafe" }),
+    });
+
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body).toMatchObject({
+      ok: true,
+      data: { status: "cancelled", extractorId: "hiringcafe" },
+    });
+    expect(browser.waitForHiringCafeBrowserChallenge).not.toHaveBeenCalled();
+    expect(browser.closeHiringCafeBrowser).toHaveBeenCalled();
+    expect(pipeline.resolvePipelineChallenge).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid skip requests and unknown challenges with the API contract", async () => {
+    const invalid = await fetch(
+      `${baseUrl}/api/pipeline/skip-challenge-search`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-request-id": "skip-invalid",
+        },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(invalid.status).toBe(400);
+    expect(invalid.headers.get("x-request-id")).toBe("skip-invalid");
+    expect(await invalid.json()).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_REQUEST" },
+      meta: { requestId: "skip-invalid" },
+    });
+
+    const missing = await fetch(
+      `${baseUrl}/api/pipeline/skip-challenge-search`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extractorId: "hiringcafe" }),
+      },
+    );
+    const missingBody = await missing.json();
+    expect(missing.status, JSON.stringify(missingBody)).toBe(404);
+    expect(missingBody).toMatchObject({
+      ok: false,
+      error: { code: "NOT_FOUND" },
+    });
+  });
+
+  it("rejects invalid cancel-source requests and unknown challenges with the API contract", async () => {
+    const invalid = await fetch(
+      `${baseUrl}/api/pipeline/cancel-challenge-source`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(invalid.status).toBe(400);
+
+    const missing = await fetch(
+      `${baseUrl}/api/pipeline/cancel-challenge-source`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extractorId: "gradcracker" }),
+      },
+    );
+    const missingBody = await missing.json();
+    expect(missing.status, JSON.stringify(missingBody)).toBe(404);
+    expect(missingBody).toMatchObject({
+      ok: false,
+      error: { code: "NOT_FOUND" },
+    });
+  });
+
+  it("cancels a challenged source and reports the remaining challenges", async () => {
+    const pipeline = await import("@server/pipeline/index");
+    vi.mocked(pipeline.cancelPipelineChallengeSource).mockReturnValueOnce({
+      status: "cancelled",
+      remaining: 1,
+      wasSolving: true,
+    });
+
+    const res = await fetch(`${baseUrl}/api/pipeline/cancel-challenge-source`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ extractorId: "gradcracker" }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      data: {
+        status: "cancelled",
+        extractorId: "gradcracker",
+        remaining: 1,
+        wasSolving: true,
+      },
+    });
+    expect(pipeline.cancelPipelineChallengeSource).toHaveBeenCalledWith(
+      "gradcracker",
+    );
   });
 
   it("streams pipeline progress over SSE", async () => {

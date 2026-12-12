@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  LOCATION_INPUT_MODE_VALUES,
   LOCATION_MATCH_STRICTNESS_VALUES,
   LOCATION_SEARCH_SCOPE_VALUES,
 } from "./location-preferences";
@@ -14,7 +15,9 @@ import {
   type LlmProviderId,
   type LlmPurposeApiKeys,
   type LlmPurposeOverrides,
+  PDF_PAPER_SIZE_VALUES,
   PDF_RENDERER_VALUES,
+  type PdfPaperSize,
   type PdfRenderer,
   type ResumeProjectsSettings,
   TYPST_THEME_VALUES,
@@ -29,6 +32,12 @@ function parseIntOrNull(raw: string | undefined): number | null {
   if (!raw) return null;
   const parsed = parseInt(raw, 10);
   return Number.isNaN(parsed) ? null : parsed;
+}
+
+function parseNumberOrNull(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function parseJsonArrayOrNull(raw: string | undefined): string[] | null {
@@ -74,10 +83,13 @@ function normalizeLlmProviderOrNull(raw: string | undefined): string | null {
 }
 
 export const DEFAULT_GEMINI_MODEL = "google/gemini-3-flash-preview";
+export const DEFAULT_ATLAS_CLOUD_MODEL = "deepseek-ai/deepseek-v3.2";
+export const DEFAULT_API_ROUTE_MODEL = "gpt-6.1-sol";
 export const DEFAULT_OPENAI_MODEL = "gpt-5.4-mini";
 export const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
 export const DEFAULT_GLM_MODEL = "glm-5.1";
 export const DEFAULT_CODEX_MODEL = "gpt-5.4-mini";
+export const DEFAULT_CLAUDE_CLI_MODEL = "claude-sonnet-5";
 
 export function getDefaultModelForProvider(
   provider: string | null | undefined,
@@ -89,6 +101,17 @@ export function getDefaultModelForProvider(
   }
 
   const normalizedProvider = normalizeLlmProviderOrNull(provider ?? undefined);
+
+  if (normalizedProvider === "api_route") {
+    return DEFAULT_API_ROUTE_MODEL;
+  }
+
+  if (
+    normalizedProvider === "atlascloud" ||
+    normalizedProvider === "atlas_cloud"
+  ) {
+    return DEFAULT_ATLAS_CLOUD_MODEL;
+  }
 
   if (normalizedProvider === "openai") {
     return DEFAULT_OPENAI_MODEL;
@@ -102,6 +125,10 @@ export function getDefaultModelForProvider(
     return DEFAULT_GEMINI_MODEL;
   }
 
+  if (normalizedProvider === "claude_cli") {
+    return DEFAULT_CLAUDE_CLI_MODEL;
+  }
+
   if (normalizedProvider === "glm") {
     return DEFAULT_GLM_MODEL;
   }
@@ -110,7 +137,9 @@ export function getDefaultModelForProvider(
     return DEFAULT_CODEX_MODEL;
   }
 
-  if (normalizedProvider === "ollama") {
+  // Both serve whatever the operator has installed or configured, so there
+  // is no model name that is right everywhere.
+  if (normalizedProvider === "ollama" || normalizedProvider === "litellm") {
     return "";
   }
   return DEFAULT_GEMINI_MODEL;
@@ -182,6 +211,7 @@ const parseChatStyleManualLanguageOrNull = createEnumParser(
 );
 const parsePdfRendererOrNull = createEnumParser(PDF_RENDERER_VALUES);
 const parseTypstThemeOrNull = createEnumParser(TYPST_THEME_VALUES);
+const parsePdfPaperSizeOrNull = createEnumParser(PDF_PAPER_SIZE_VALUES);
 
 const llmPurposeOverrideSchema = z.object({
   provider: z.preprocess(
@@ -425,6 +455,14 @@ export const settingsRegistry = {
     serialize: (value: TypstTheme | null | undefined): string | null =>
       value ?? null,
   },
+  pdfPaperSize: {
+    kind: "typed" as const,
+    schema: z.enum(PDF_PAPER_SIZE_VALUES),
+    default: (): PdfPaperSize => "auto",
+    parse: parsePdfPaperSizeOrNull,
+    serialize: (value: PdfPaperSize | null | undefined): string | null =>
+      value ?? null,
+  },
   ukvisajobsMaxJobs: {
     kind: "typed" as const,
     schema: z.number().int().min(1).max(1000),
@@ -529,6 +567,35 @@ export const settingsRegistry = {
     parse: parseWorkplaceTypesOrNull,
     serialize: serializeNullableJsonArray,
   },
+  onboardingProfileCompleted: {
+    kind: "typed" as const,
+    schema: z.boolean(),
+    default: (): boolean => false,
+    parse: parseBitBoolOrNull,
+    serialize: serializeBitBool,
+  },
+  onboardingLlmCompleted: {
+    kind: "typed" as const,
+    schema: z.boolean(),
+    default: (): boolean => false,
+    parse: parseBitBoolOrNull,
+    serialize: serializeBitBool,
+  },
+  onboardingResumeConfirmedSource: {
+    kind: "typed" as const,
+    schema: z.string().trim().max(300),
+    default: (): string => "",
+    parse: parseNonEmptyStringOrNull,
+    serialize: (value: string | null | undefined): string | null =>
+      value ?? null,
+  },
+  onboardingLegacyMigrationPending: {
+    kind: "typed" as const,
+    schema: z.boolean(),
+    default: (): boolean => false,
+    parse: parseBitBoolOrNull,
+    serialize: serializeBitBool,
+  },
   blockedCompanyKeywords: {
     kind: "typed" as const,
     schema: z.array(z.string().trim().min(1).max(200)).max(200),
@@ -586,6 +653,35 @@ export const settingsRegistry = {
     parse: parseNonEmptyStringOrNull,
     serialize: (value: string | null | undefined): string | null =>
       value ?? null,
+  },
+  locationSearchMode: {
+    kind: "typed" as const,
+    schema: z.enum(LOCATION_INPUT_MODE_VALUES),
+    default: () => "radius" as const,
+    parse: parseNonEmptyStringOrNull,
+    serialize: (value: string | null | undefined): string | null =>
+      value ?? null,
+  },
+  locationLatitude: {
+    kind: "typed" as const,
+    schema: z.number().min(-90).max(90).nullable(),
+    default: (): number | null => null,
+    parse: parseNumberOrNull,
+    serialize: serializeNullableNumber,
+  },
+  locationLongitude: {
+    kind: "typed" as const,
+    schema: z.number().min(-180).max(180).nullable(),
+    default: (): number | null => null,
+    parse: parseNumberOrNull,
+    serialize: serializeNullableNumber,
+  },
+  locationRadiusMiles: {
+    kind: "typed" as const,
+    schema: z.number().int().min(1).max(200),
+    default: (): number => 50,
+    parse: parseIntOrNull,
+    serialize: serializeNullableNumber,
   },
   locationSearchScope: {
     kind: "typed" as const,

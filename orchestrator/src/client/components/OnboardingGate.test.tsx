@@ -89,6 +89,28 @@ describe("OnboardingGate", () => {
     expect(useOnboardingStatus).not.toHaveBeenCalled();
   });
 
+  it("does not check onboarding while an SSO callback is being completed", () => {
+    render(
+      <MemoryRouter initialEntries={["/sso/callback/google"]}>
+        <OnboardingGate />
+        <Routes>
+          <Route
+            path="/sso/callback/:provider"
+            element={<div>sso-callback</div>}
+          />
+          <Route path="/sign-in" element={<div>sign-in</div>} />
+          <Route path="/onboarding" element={<div>onboarding</div>} />
+        </Routes>
+      </MemoryRouter>,
+      { wrapper: createWrapper() },
+    );
+
+    expect(screen.getByText("sso-callback")).toBeInTheDocument();
+    expect(screen.queryByText("sign-in")).not.toBeInTheDocument();
+    expect(screen.queryByText("onboarding")).not.toBeInTheDocument();
+    expect(useOnboardingStatus).not.toHaveBeenCalled();
+  });
+
   it("does not redirect once onboarding is complete", async () => {
     vi.mocked(useOnboardingStatus).mockReturnValue({
       checking: false,
@@ -110,6 +132,29 @@ describe("OnboardingGate", () => {
       expect(useOnboardingStatus).toHaveBeenCalled();
     });
     expect(screen.getByText("overview")).toBeInTheDocument();
+    expect(screen.queryByText("onboarding")).not.toBeInTheDocument();
+  });
+
+  it("allows Resume Studio only while the resume step is next", async () => {
+    vi.mocked(useOnboardingStatus).mockReturnValue({
+      checking: false,
+      complete: false,
+      nextRequirementId: "resume",
+    } as any);
+
+    render(
+      <MemoryRouter initialEntries={["/design-resume"]}>
+        <OnboardingGate />
+        <Routes>
+          <Route path="/design-resume" element={<div>resume studio</div>} />
+          <Route path="/onboarding" element={<div>onboarding</div>} />
+        </Routes>
+      </MemoryRouter>,
+      { wrapper: createWrapper() },
+    );
+
+    await waitFor(() => expect(useOnboardingStatus).toHaveBeenCalled());
+    expect(screen.getByText("resume studio")).toBeInTheDocument();
     expect(screen.queryByText("onboarding")).not.toBeInTheDocument();
   });
 

@@ -19,6 +19,7 @@ import {
   validateAndMaybePersistRxResumeMode,
 } from "@client/lib/rxresume-config";
 import { BackupSettingsSection } from "@client/pages/settings/components/BackupSettingsSection";
+import { BillingSettingsSection } from "@client/pages/settings/components/BillingSettingsSection";
 import { ChatSettingsSection } from "@client/pages/settings/components/ChatSettingsSection";
 import { DangerZoneSection } from "@client/pages/settings/components/DangerZoneSection";
 import { DisplaySettingsSection } from "@client/pages/settings/components/DisplaySettingsSection";
@@ -80,6 +81,7 @@ const DEFAULT_FORM_VALUES: UpdateSettingsInput = {
   resumeProjects: null,
   pdfRenderer: "rxresume",
   typstTheme: "classic",
+  pdfPaperSize: "auto",
   rxresumeBaseResumeId: null,
   showSponsorInfo: null,
   renderMarkdownInJobDescriptions: null,
@@ -127,6 +129,7 @@ const EMPTY_RXRESUME_VALIDATION_BADGE_STATE: RxResumeValidationBadgeState = {
 };
 
 type SettingsSectionId =
+  | "billing"
   | "model"
   | "chat"
   | "prompt-templates"
@@ -140,6 +143,7 @@ type SettingsSectionId =
   | "danger-zone";
 
 type SettingsGroupId =
+  | "account"
   | "ai"
   | "scoring"
   | "integrations"
@@ -163,6 +167,18 @@ type SettingsNavGroup = {
 
 const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
   {
+    id: "account",
+    label: "Account",
+    items: [
+      {
+        id: "billing",
+        label: "Plan & Billing",
+        description: "Your hosted plan, included AI, and Stripe subscription.",
+        searchTerms: ["plan", "billing", "subscription", "stripe", "pro"],
+      },
+    ],
+  },
+  {
     id: "ai",
     label: "AI",
     items: [
@@ -177,7 +193,10 @@ const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
           "glm",
           "gemini",
           "gemini_cli",
+          "claude",
+          "claude_cli",
           "ollama",
+          "litellm",
           "codex",
         ],
       },
@@ -241,7 +260,19 @@ const SETTINGS_NAV_GROUPS: SettingsNavGroup[] = [
         id: "environment",
         label: "Workspace Access",
         description: "Service credentials and authentication protection.",
-        searchTerms: ["security", "auth", "adzuna", "ukvisajobs"],
+        searchTerms: [
+          "security",
+          "auth",
+          "adzuna",
+          "ukvisajobs",
+          "sso",
+          "single sign-on",
+          "oidc",
+          "google",
+          "github",
+          "connected accounts",
+          "password",
+        ],
       },
     ],
   },
@@ -287,6 +318,7 @@ const SECTION_FIELD_MAP: Record<
   SettingsSectionId,
   Array<keyof UpdateSettingsInput>
 > = {
+  billing: [],
   model: [
     "llmProvider",
     "llmBaseUrl",
@@ -408,6 +440,7 @@ const NULL_SETTINGS_PAYLOAD: UpdateSettingsInput = {
   resumeProjects: null,
   pdfRenderer: null,
   typstTheme: null,
+  pdfPaperSize: null,
   rxresumeBaseResumeId: null,
   showSponsorInfo: null,
   renderMarkdownInJobDescriptions: null,
@@ -475,6 +508,7 @@ const mapSettingsToForm = (data: AppSettings): UpdateSettingsInput => ({
   resumeProjects: data.resumeProjects.override,
   pdfRenderer: data.pdfRenderer.override ?? data.pdfRenderer.value,
   typstTheme: data.typstTheme.override ?? data.typstTheme.value,
+  pdfPaperSize: data.pdfPaperSize.override ?? data.pdfPaperSize.value,
   rxresumeBaseResumeId: data.rxresumeBaseResumeId,
   showSponsorInfo: data.showSponsorInfo.override,
   renderMarkdownInJobDescriptions:
@@ -641,6 +675,10 @@ const getDerivedSettings = (settings: AppSettings | null) => {
         effective: settings?.typstTheme?.value ?? "classic",
         default: settings?.typstTheme?.default ?? "classic",
       },
+      pdfPaperSize: {
+        effective: settings?.pdfPaperSize?.value ?? "auto",
+        default: settings?.pdfPaperSize?.default ?? "auto",
+      },
     },
     display: {
       showSponsorInfo: {
@@ -769,6 +807,7 @@ export const SettingsPage: React.FC = () => {
 
   const [settingsSearch, setSettingsSearch] = useState("");
   const [isSaving, setIsSaving] = useState(false);
+  const [isBillingBusy, setIsBillingBusy] = useState(false);
   const [rxresumeValidationStatus, setRxresumeValidationStatus] =
     useState<RxResumeValidationBadgeState>(
       EMPTY_RXRESUME_VALIDATION_BADGE_STATE,
@@ -824,19 +863,44 @@ export const SettingsPage: React.FC = () => {
     queryKey: queryKeys.app.status(),
     queryFn: api.getAppStatus,
   });
+  const isHostedMode = appStatusQuery.data?.appMode === "hosted";
+  const billingQuery = useQuery({
+    queryKey: queryKeys.billing.status(),
+    queryFn: api.getBillingStatus,
+    enabled: isHostedMode,
+  });
+  const currentUserQuery = useQuery({
+    queryKey: ["auth", "me"],
+    queryFn: api.getCurrentAuthUser,
+    retry: false,
+  });
   const backupsQuery = useQuery({
     queryKey: queryKeys.backups.list(),
     queryFn: api.getBackups,
+    enabled: currentUserQuery.data?.isSystemAdmin === true,
   });
   const updateSettingsMutation = useUpdateSettingsMutation();
   const isLoading = settingsQuery.isLoading;
   const backups = backupsQuery.data?.backups ?? [];
   const nextScheduled = backupsQuery.data?.nextScheduled ?? null;
   const isLoadingBackups = backupsQuery.isLoading;
-  const canEditLlmSettings =
-    appStatusQuery.data?.capabilities.userEditableLlmSettings ?? true;
+  const canEditLlmSettings = isHostedMode
+    ? (billingQuery.data?.userEditableLlmSettings ?? false)
+    : (appStatusQuery.data?.capabilities.userEditableLlmSettings ?? true);
   useQueryErrorToast(appStatusQuery.error, "Failed to load app status");
   useQueryErrorToast(backupsQuery.error, "Failed to load backups");
+  useQueryErrorToast(billingQuery.error, "Failed to load billing status");
+
+  const openStripe = async (createSession: () => Promise<{ url: string }>) => {
+    setIsBillingBusy(true);
+    try {
+      const { url } = await createSession();
+      window.location.assign(url);
+    } catch (error) {
+      showErrorToast(error, "Failed to open Stripe");
+      setIsBillingBusy(false);
+    }
+  };
 
   const resumeProjectsValue = useWatch({
     control,
@@ -1182,6 +1246,10 @@ export const SettingsPage: React.FC = () => {
           data.typstTheme,
           reactiveResume.typstTheme.default,
         ),
+        pdfPaperSize: nullIfSame(
+          data.pdfPaperSize,
+          reactiveResume.pdfPaperSize.default,
+        ),
         ...(dirtyFields.rxresumeBaseResumeId
           ? { rxresumeBaseResumeId: normalizeString(data.rxresumeBaseResumeId) }
           : {}),
@@ -1422,10 +1490,12 @@ export const SettingsPage: React.FC = () => {
       SETTINGS_NAV_GROUPS.map((group) => ({
         ...group,
         items: group.items.filter(
-          (item) => canEditLlmSettings || item.id !== "model",
+          (item) =>
+            (item.id !== "billing" || isHostedMode) &&
+            (canEditLlmSettings || item.id !== "model"),
         ),
       })).filter((group) => group.items.length > 0),
-    [canEditLlmSettings],
+    [canEditLlmSettings, isHostedMode],
   );
 
   const filteredNavGroups = useMemo(
@@ -1502,6 +1572,16 @@ export const SettingsPage: React.FC = () => {
     }
 
     switch (sectionId) {
+      case "billing":
+        return billingQuery.data
+          ? {
+              label: billingQuery.data.plan === "pro" ? "Pro" : "Free",
+              variant:
+                billingQuery.data.plan === "pro"
+                  ? ("outline" as const)
+                  : ("secondary" as const),
+            }
+          : null;
       case "model":
         return model.llmProvider
           ? { label: "Configured", variant: "outline" as const }
@@ -1562,6 +1642,17 @@ export const SettingsPage: React.FC = () => {
 
   let activeSectionContent: React.ReactNode;
   switch (activeSection) {
+    case "billing":
+      activeSectionContent = (
+        <BillingSettingsSection
+          status={billingQuery.data}
+          isLoading={billingQuery.isLoading}
+          isBusy={isBillingBusy}
+          onUpgrade={() => void openStripe(api.createBillingCheckout)}
+          onManage={() => void openStripe(api.createBillingPortal)}
+        />
+      );
+      break;
     case "model":
       activeSectionContent = (
         <ModelSettingsSection
@@ -1689,7 +1780,11 @@ export const SettingsPage: React.FC = () => {
           statusesToClear={statusesToClear}
           toggleStatusToClear={toggleStatusToClear}
           handleClearByStatuses={handleClearByStatuses}
-          handleClearDatabase={handleClearDatabase}
+          handleClearDatabase={
+            currentUserQuery.data?.isSystemAdmin
+              ? handleClearDatabase
+              : undefined
+          }
           handleClearByScore={handleClearByScore}
           isLoading={isLoading}
           isSaving={isSaving}
@@ -1737,36 +1832,38 @@ export const SettingsPage: React.FC = () => {
                 : null
             }
             actions={
-              <>
-                {activeSectionIsDirty ? (
+              activeSection === "billing" ? null : (
+                <>
+                  {activeSectionIsDirty ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="whitespace-nowrap"
+                      onClick={handleDiscardChanges}
+                      disabled={isLoading || isSaving || !isDirty}
+                    >
+                      Discard changes
+                    </Button>
+                  ) : null}
                   <Button
                     type="button"
                     variant="outline"
                     className="whitespace-nowrap"
-                    onClick={handleDiscardChanges}
-                    disabled={isLoading || isSaving || !isDirty}
+                    onClick={handleReset}
+                    disabled={isLoading || isSaving || !settings}
                   >
-                    Discard changes
+                    Reset to defaults
                   </Button>
-                ) : null}
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="whitespace-nowrap"
-                  onClick={handleReset}
-                  disabled={isLoading || isSaving || !settings}
-                >
-                  Reset to defaults
-                </Button>
-                <Button
-                  type="button"
-                  className="whitespace-nowrap"
-                  onClick={handleSubmit(onSave)}
-                  disabled={isLoading || isSaving || !canSave}
-                >
-                  {isSaving ? "Saving..." : "Save changes"}
-                </Button>
-              </>
+                  <Button
+                    type="button"
+                    className="whitespace-nowrap"
+                    onClick={handleSubmit(onSave)}
+                    disabled={isLoading || isSaving || !canSave}
+                  >
+                    {isSaving ? "Saving..." : "Save changes"}
+                  </Button>
+                </>
+              )
             }
             footer={
               Object.keys(errors).length > 0 ? (

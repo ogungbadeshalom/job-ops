@@ -22,7 +22,8 @@ export const OnboardingGate: React.FC = () => {
     if (
       location.pathname === "/onboarding" ||
       location.pathname === "/sign-in" ||
-      location.pathname === "/offline"
+      location.pathname === "/offline" ||
+      location.pathname.startsWith("/sso/callback/")
     ) {
       setSetupRequired(null);
       return;
@@ -52,7 +53,8 @@ export const OnboardingGate: React.FC = () => {
   if (
     location.pathname === "/onboarding" ||
     location.pathname === "/sign-in" ||
-    location.pathname === "/offline"
+    location.pathname === "/offline" ||
+    location.pathname.startsWith("/sso/callback/")
   ) {
     return null;
   }
@@ -65,12 +67,12 @@ export const OnboardingGate: React.FC = () => {
     return <Navigate to="/onboarding" replace />;
   }
 
-  return <OnboardingRedirect />;
+  return <OnboardingRedirect pathname={location.pathname} />;
 };
 
-const OnboardingRedirect: React.FC = () => {
+const OnboardingRedirect: React.FC<{ pathname: string }> = ({ pathname }) => {
   const { error } = useSettings();
-  const { checking, complete } = useOnboardingStatus();
+  const { checking, complete, nextRequirementId } = useOnboardingStatus();
 
   if (error) {
     if (!navigator.onLine) {
@@ -80,6 +82,13 @@ const OnboardingRedirect: React.FC = () => {
   }
 
   if (checking || complete) {
+    return null;
+  }
+
+  if (
+    nextRequirementId === "resume" &&
+    (pathname === "/design-resume" || pathname.startsWith("/design-resume/"))
+  ) {
     return null;
   }
 

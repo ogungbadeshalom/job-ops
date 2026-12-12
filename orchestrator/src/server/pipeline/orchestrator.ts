@@ -14,7 +14,9 @@ import { trackServerProductEvent } from "@infra/product-analytics";
 import { runWithRequestContext } from "@infra/request-context";
 import { getPrivateDataScope } from "@server/tenancy/private-scope";
 import { createLocationIntentFromLegacyInputs } from "@shared/location-domain.js";
+import { resolveResumeProjectSelection } from "@shared/resume-projects";
 import type {
+  CreateJobInput,
   JobStatus,
   PipelineConfig,
   PipelineRunSavedDetails,
@@ -33,6 +35,7 @@ import {
   createJobPdfFingerprint,
   resolvePdfFingerprintContext,
 } from "../services/pdf-fingerprint";
+import { removeStoredJobPdf } from "../services/pdf-storage";
 import { getProfile } from "../services/profile";
 import { pickProjectIdsForJob } from "../services/projectSelection";
 import {
@@ -91,11 +94,16 @@ type TenantPipelineState = {
   activePipelineRunId: string | null;
   cancelRequestedAt: string | null;
   activeChallengeState: ChallengeState | null;
+  attemptedChallengeSearchStates: Set<string>;
+  skippedChallengeSearchStates: Set<string>;
+  cancelledChallengeExtractors: Set<string>;
   activeLlmConfigState: LlmConfigState | null;
 };
 
 type ChallengeState = {
   challenges: Map<string, PendingChallenge>;
+  solving: Set<string>;
+  solveAborts: Map<string, AbortController>;
   resolve: () => void;
 };
 
@@ -119,6 +127,9 @@ function getPipelineState(
       activePipelineRunId: null,
       cancelRequestedAt: null,
       activeChallengeState: null,
+      attemptedChallengeSearchStates: new Set(),
+      skippedChallengeSearchStates: new Set(),
+      cancelledChallengeExtractors: new Set(),
       activeLlmConfigState: null,
     };
     pipelineStateByTenant.set(scopeKey, state);
@@ -156,6 +167,16 @@ async function resolveLocationIntent(
     workplaceTypes: parseWorkplaceTypes(settings.workplaceTypes),
     searchScope: settings.locationSearchScope,
     matchStrictness: settings.locationMatchStrictness,
+    proximity:
+      settings.locationSearchMode === "radius" &&
+      settings.locationLatitude != null &&
+      settings.locationLongitude != null
+        ? {
+            latitude: Number(settings.locationLatitude),
+            longitude: Number(settings.locationLongitude),
+            radiusMiles: Number(settings.locationRadiusMiles ?? 50),
+          }
+        : null,
   });
 }
 
@@ -166,6 +187,19 @@ async function resolveLocationIntent(
 // kills a running one. This is intentional: challenges happen at most once
 // per day per extractor, and the user is actively present to solve them.
 
+function hiringCafeSearchState(challenge: PendingChallenge): string | null {
+  if (challenge.extractorId !== "hiringcafe") return null;
+  try {
+    const url = new URL(challenge.url);
+    if (url.origin !== "https://hiringcafe.com" || url.pathname !== "/") {
+      return null;
+    }
+    return url.searchParams.get("searchState");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Returns the list of challenges currently blocking the pipeline, or empty if
  * the pipeline is not paused on challenges.
@@ -174,6 +208,82 @@ export function getPendingChallenges(): PendingChallenge[] {
   const challengeState = getPipelineState().activeChallengeState;
   if (!challengeState) return [];
   return Array.from(challengeState.challenges.values());
+}
+
+/** Mark a browser solve attempt and prevent a concurrent skip. */
+export function beginPipelineChallengeSolve(
+  extractorId: string,
+  abortController?: AbortController,
+): (() => void) | null {
+  const state = getPipelineState();
+  const challengeState = state.activeChallengeState;
+  const challenge = challengeState?.challenges.get(extractorId);
+  if (!challengeState || !challenge || challengeState.solving.has(extractorId))
+    return null;
+
+  challengeState.solving.add(extractorId);
+  if (abortController) {
+    challengeState.solveAborts.set(extractorId, abortController);
+  }
+  const searchState = hiringCafeSearchState(challenge);
+  if (searchState) {
+    state.attemptedChallengeSearchStates.add(searchState);
+    challenge.solveAttempted = true;
+    progressHelpers.challengeRequired(
+      Array.from(challengeState.challenges.values()),
+    );
+  }
+
+  return () => {
+    challengeState.solveAborts.delete(extractorId);
+    challengeState.solving.delete(extractorId);
+  };
+}
+
+export function skipPipelineChallengeSearch(
+  extractorId: string,
+):
+  | { status: "skipped"; remaining: number }
+  | { status: "not_found" }
+  | { status: "not_allowed" }
+  | { status: "busy" } {
+  const state = getPipelineState();
+  const challengeState = state.activeChallengeState;
+  const challenge = challengeState?.challenges.get(extractorId);
+  if (!challengeState || !challenge) return { status: "not_found" };
+  if (challengeState.solving.has(extractorId)) return { status: "busy" };
+
+  const searchState = hiringCafeSearchState(challenge);
+  if (!searchState || !state.attemptedChallengeSearchStates.has(searchState)) {
+    return { status: "not_allowed" };
+  }
+
+  state.skippedChallengeSearchStates.add(searchState);
+  const { remaining } = resolvePipelineChallenge(extractorId);
+  return { status: "skipped", remaining };
+}
+
+/**
+ * Drop a challenged extractor from the current run entirely (no retry): jobs
+ * found so far are kept and the run continues once the other challenges are
+ * resolved. Aborts an in-flight solve for that extractor, if any.
+ */
+export function cancelPipelineChallengeSource(
+  extractorId: string,
+):
+  | { status: "cancelled"; remaining: number; wasSolving: boolean }
+  | { status: "not_found" } {
+  const state = getPipelineState();
+  const challengeState = state.activeChallengeState;
+  const challenge = challengeState?.challenges.get(extractorId);
+  if (!challengeState || !challenge) return { status: "not_found" };
+
+  const wasSolving = challengeState.solving.has(extractorId);
+  challengeState.solveAborts.get(extractorId)?.abort();
+  state.cancelledChallengeExtractors.add(extractorId);
+  progressHelpers.settleFanoutTask(extractorId, "complete");
+  const { remaining } = resolvePipelineChallenge(extractorId);
+  return { status: "cancelled", remaining, wasSolving };
 }
 
 /**
@@ -232,21 +342,34 @@ function ensureNotCancelled(scopeKey = getPipelineScopeKey()): void {
   }
 }
 
-function buildRepeatedChallengeMessage(args: {
-  challenges: PendingChallenge[];
-  sourceErrors: string[];
-}): string {
-  const extractorNames =
-    args.challenges
-      .map((challenge) => challenge.extractorName || challenge.extractorId)
-      .filter(Boolean)
-      .join(", ") || "One or more extractors";
-  const sourceDetails =
-    args.sourceErrors.length > 0
-      ? ` Details: ${args.sourceErrors.join("; ")}`
-      : "";
+function mergeRetriedJobs(
+  originalJobs: CreateJobInput[],
+  retriedJobs: CreateJobInput[],
+): CreateJobInput[] {
+  const merged = [...originalJobs];
+  for (const retried of retriedJobs) {
+    const index = merged.findIndex(
+      (original) =>
+        original.source === retried.source &&
+        ((original.sourceJobId &&
+          retried.sourceJobId &&
+          original.sourceJobId === retried.sourceJobId) ||
+          original.jobUrl === retried.jobUrl),
+    );
+    if (index < 0) {
+      merged.push(retried);
+      continue;
+    }
 
-  return `${extractorNames} still returned a Cloudflare challenge after the solve step, so the pipeline stopped instead of completing with zero jobs.${sourceDetails}`;
+    const existing = merged[index];
+    merged[index] = {
+      ...existing,
+      ...Object.fromEntries(
+        Object.entries(retried).filter(([, value]) => value != null),
+      ),
+    };
+  }
+  return merged;
 }
 
 /**
@@ -281,6 +404,9 @@ export async function runPipeline(
   tenantState.isRunning = true;
   tenantState.activePipelineRunId = "pending";
   tenantState.cancelRequestedAt = null;
+  tenantState.attemptedChallengeSearchStates.clear();
+  tenantState.skippedChallengeSearchStates.clear();
+  tenantState.cancelledChallengeExtractors.clear();
   resetProgress();
   const locationIntent = await resolveLocationIntent(config);
   const mergedConfig = { ...DEFAULT_CONFIG, ...config, locationIntent };
@@ -323,7 +449,12 @@ export async function runPipeline(
       topN: mergedConfig.topN,
       minSuitabilityScore: mergedConfig.minSuitabilityScore,
       sources: mergedConfig.sources,
-      locationIntent: mergedConfig.locationIntent,
+      locationIntent: {
+        selectedCountry: locationIntent.selectedCountry,
+        cityCount: locationIntent.cityLocations.length,
+        radiusMiles: locationIntent.proximity?.radiusMiles ?? null,
+        hasProximity: Boolean(locationIntent.proximity),
+      },
     });
 
     try {
@@ -347,7 +478,20 @@ export async function runPipeline(
       });
 
       // ---------- Challenge pause/resume ----------
-      if (pendingChallenges.length > 0) {
+      let pausedForChallenges = false;
+      while (pendingChallenges.length > 0) {
+        pausedForChallenges = true;
+        pendingChallenges = pendingChallenges.map((challenge) => {
+          const searchState = hiringCafeSearchState(challenge);
+          return searchState
+            ? {
+                ...challenge,
+                canSkipSearch: true,
+                solveAttempted:
+                  tenantState.attemptedChallengeSearchStates.has(searchState),
+              }
+            : challenge;
+        });
         pipelineLogger.info("Challenges detected, pausing pipeline", {
           challenges: pendingChallenges.map((c) => ({
             extractorId: c.extractorId,
@@ -362,13 +506,13 @@ export async function runPipeline(
         // called from the POST /api/pipeline/solve-challenge endpoint (4d).
         // Cancellation still works: the cancel endpoint sets cancelRequestedAt,
         // and ensureNotCancelled() fires after the Promise resolves.
-        const challengedSources = pendingChallenges.flatMap((c) => c.sources);
-
         await new Promise<void>((resolve) => {
           tenantState.activeChallengeState = {
             challenges: new Map(
               pendingChallenges.map((c) => [c.extractorId, c]),
             ),
+            solving: new Set(),
+            solveAborts: new Map(),
             resolve,
           };
         });
@@ -376,7 +520,42 @@ export async function runPipeline(
 
         ensureNotCancelled(scopeKey);
 
+        // Sources cancelled via cancel-challenge-source are dropped from the
+        // run entirely: no retry, jobs found so far are kept.
+        const activeChallenges = pendingChallenges.filter((challenge) => {
+          if (
+            !tenantState.cancelledChallengeExtractors.has(challenge.extractorId)
+          )
+            return true;
+          sourceErrors.push(
+            `${challenge.extractorName}: cancelled during browser check`,
+          );
+          pipelineLogger.info("Dropping cancelled challenged source", {
+            extractorId: challenge.extractorId,
+          });
+          return false;
+        });
+        if (activeChallenges.length === 0) {
+          pendingChallenges = [];
+          break;
+        }
+
         // Re-run only the extractors that had challenges
+        const challengedSources = activeChallenges.flatMap((c) => c.sources);
+        const retryChallengeUrls = Object.fromEntries(
+          activeChallenges.map((challenge) => [
+            challenge.extractorId,
+            challenge.url,
+          ]),
+        );
+        const resumeStates = Object.fromEntries(
+          activeChallenges.flatMap((challenge) =>
+            challenge.resumeState !== undefined
+              ? [[challenge.extractorId, challenge.resumeState]]
+              : [],
+          ),
+        );
+
         pipelineLogger.info("Challenges resolved, re-running extractors", {
           sources: challengedSources,
         });
@@ -385,38 +564,43 @@ export async function runPipeline(
         const retryResult = await discoverJobsStep({
           mergedConfig: retryConfig,
           includeWatchlist: false,
+          preserveFanout: true,
+          fanoutSeedJobs: discoveredJobs,
+          retryChallengeUrls,
+          resumeStates,
+          skippedChallengeSearchStates: Array.from(
+            tenantState.skippedChallengeSearchStates,
+          ),
           shouldCancel: () =>
             getPipelineState(scopeKey).cancelRequestedAt !== null,
         });
 
-        discoveredJobs = [...discoveredJobs, ...retryResult.discoveredJobs];
+        discoveredJobs = mergeRetriedJobs(
+          discoveredJobs,
+          retryResult.discoveredJobs,
+        );
         sourceErrors = [...sourceErrors, ...retryResult.sourceErrors];
+
+        // Keep the run paused until every challenged source finishes a retry
+        // without another challenge. Jobs collected so far stay in memory and
+        // are imported only after discovery is complete.
         pendingChallenges = retryResult.pendingChallenges;
-
-        // If the retry itself hits challenges again (e.g. no reusable cookie was
-        // persisted, or the cookie was rejected), keep partial results only when
-        // something useful was discovered. Otherwise stop loudly instead of
-        // presenting a successful zero-job run.
-        if (retryResult.pendingChallenges.length > 0) {
-          const message = buildRepeatedChallengeMessage({
-            challenges: retryResult.pendingChallenges,
-            sourceErrors: retryResult.sourceErrors,
-          });
-
-          if (discoveredJobs.length === 0) {
-            throw new Error(message);
-          }
-
-          pipelineLogger.warn(message, {
-            retryPendingChallenges: retryResult.pendingChallenges.map(
-              (c) => c.extractorId,
+        if (pendingChallenges.length > 0) {
+          pipelineLogger.warn("Challenge persists; pausing again", {
+            retryPendingChallenges: pendingChallenges.map(
+              (challenge) => challenge.extractorId,
             ),
-            retrySourceErrors: retryResult.sourceErrors,
           });
         }
-
-        progressHelpers.crawlingComplete(discoveredJobs.length);
       }
+
+      // The pre-loop persist only captured the initial sourceErrors; retries
+      // and cancelled-source notes appended inside the loop need saving too.
+      if (pausedForChallenges) {
+        await persistResultSummary({ stage: "discovery", sourceErrors });
+      }
+
+      progressHelpers.crawlingComplete(discoveredJobs.length);
 
       ensureNotCancelled(scopeKey);
       jobsDiscovered = discoveredJobs.length;
@@ -429,20 +613,26 @@ export async function runPipeline(
         jobsDiscovered,
       });
 
-      let unprocessedJobs: import("@shared/types").Job[] = [];
       let scoredJobs: import("./steps/types").ScoredJob[] = [];
 
       ensureNotCancelled(scopeKey);
       await persistResultSummary({ stage: "scoring" });
-      try {
-        ({ unprocessedJobs, scoredJobs } = await scoreJobsStep({
-          profile,
-          scoringInstructions: mergedConfig.scoringInstructions,
-          shouldCancel: () =>
-            getPipelineState(scopeKey).cancelRequestedAt !== null,
-        }));
-      } catch (error) {
-        if (error instanceof LlmNotConfiguredError) {
+      while (true) {
+        try {
+          ({ scoredJobs } = await scoreJobsStep({
+            profile,
+            scoringInstructions: mergedConfig.scoringInstructions,
+            visaSponsorCountryKey: mergedConfig.locationIntent?.selectedCountry,
+            hostedUsageReserved: true,
+            shouldCancel: () =>
+              getPipelineState(scopeKey).cancelRequestedAt !== null,
+          }));
+          break;
+        } catch (error) {
+          if (!(error instanceof LlmNotConfiguredError)) {
+            throw error;
+          }
+
           const message = error.message;
           progressHelpers.configurationRequired(message);
           pipelineLogger.warn("Pipeline paused — LLM not configured", error);
@@ -455,15 +645,6 @@ export async function runPipeline(
           ensureNotCancelled(scopeKey);
 
           pipelineLogger.info("LLM configured, resuming scoring");
-
-          ({ unprocessedJobs, scoredJobs } = await scoreJobsStep({
-            profile,
-            scoringInstructions: mergedConfig.scoringInstructions,
-            shouldCancel: () =>
-              getPipelineState(scopeKey).cancelRequestedAt !== null,
-          }));
-        } else {
-          throw error;
         }
       }
       await persistResultSummary({
@@ -524,7 +705,7 @@ export async function runPipeline(
       await notifyPipelineWebhookStep("pipeline.completed", {
         pipelineRunId: pipelineRun.id,
         jobsDiscovered,
-        jobsScored: unprocessedJobs.length,
+        jobsScored: scoredJobs.length,
         jobsProcessed: processedCount,
       });
 
@@ -586,6 +767,9 @@ export async function runPipeline(
       tenantState.activePipelineRunId = null;
       tenantState.cancelRequestedAt = null;
       tenantState.activeChallengeState = null;
+      tenantState.attemptedChallengeSearchStates.clear();
+      tenantState.skippedChallengeSearchStates.clear();
+      tenantState.cancelledChallengeExtractors.clear();
       tenantState.activeLlmConfigState = null;
       if (options?.hostedUsageReservationId) {
         await settleHostedUsageReservation({
@@ -599,7 +783,7 @@ export async function runPipeline(
 
 export type ProcessJobOptions = {
   force?: boolean;
-  fields?: Array<"summary" | "headline" | "skills">;
+  fields?: Array<"summary" | "headline" | "skills" | "projects">;
   requestOrigin?: string | null;
   analyticsOrigin?:
     | "move_to_ready"
@@ -661,6 +845,8 @@ export async function summarizeJob(
         shouldUpdateAllTailoring || requestedFields.includes("headline");
       const shouldUpdateSkills =
         shouldUpdateAllTailoring || requestedFields.includes("skills");
+      const shouldUpdateProjects =
+        shouldUpdateAllTailoring || requestedFields.includes("projects");
       const shouldGenerateTailoring =
         shouldUpdateSummary || shouldUpdateHeadline || shouldUpdateSkills;
 
@@ -700,7 +886,7 @@ export async function summarizeJob(
 
       // 2. Suggest Projects
       let selectedProjectIds = job.selectedProjectIds;
-      if (shouldUpdateAllTailoring) {
+      if (shouldUpdateProjects) {
         try {
           const existingSelectedProjectIds =
             parseProjectIdsCsv(selectedProjectIds);
@@ -713,46 +899,47 @@ export async function summarizeJob(
             overrideRaw: overrideResumeProjectsRaw,
           });
 
-          const locked = resumeProjects.lockedProjectIds;
-          const desiredCount = Math.max(
-            0,
-            resumeProjects.maxProjects - locked.length,
+          const currentSelection = resolveResumeProjectSelection({
+            catalog,
+            resumeProjects,
+            selectedProjectIds: existingSelectedProjectIds,
+          });
+          const mustIncludeSet = new Set(currentSelection.mustIncludeIds);
+          const currentAiIds = currentSelection.effectiveSelectedIds.filter(
+            (id) => !mustIncludeSet.has(id),
           );
-          const eligibleSet = new Set(resumeProjects.aiSelectableProjectIds);
+          const storedSelectionIsValid =
+            existingSelectedProjectIds.length > 0 &&
+            existingSelectedProjectIds.length === currentAiIds.length &&
+            existingSelectedProjectIds.every(
+              (id, index) => id === currentAiIds[index],
+            );
+          const emptySelection = resolveResumeProjectSelection({
+            catalog,
+            resumeProjects,
+          });
+          const eligibleSet = new Set(emptySelection.aiSelectableIds);
           const eligibleProjects = selectionItems.filter((p) =>
             eligibleSet.has(p.id),
           );
-          const allowedProjectIds = new Set([
-            ...locked,
-            ...eligibleProjects.map((project) => project.id),
-          ]);
-          const missingLockedProjectIds = locked.filter(
-            (id) => !existingSelectedProjectIds.includes(id),
-          );
-          const disallowedExistingProjectIds =
-            existingSelectedProjectIds.filter(
-              (id) => !allowedProjectIds.has(id),
-            );
-          const existingSelectionExceedsMax =
-            existingSelectedProjectIds.length > resumeProjects.maxProjects;
-          const existingSelectionValid =
-            existingSelectedProjectIds.length > 0 &&
-            disallowedExistingProjectIds.length === 0 &&
-            missingLockedProjectIds.length === 0 &&
-            !existingSelectionExceedsMax;
-
-          if (existingSelectionValid && !options?.force) {
-            selectedProjectIds = existingSelectedProjectIds.join(",");
+          if (storedSelectionIsValid && !options?.force) {
+            selectedProjectIds = currentAiIds.join(",");
           } else {
-            await reserveTailoringUsage();
-            const picked = await pickProjectIdsForJob({
-              jobDescription: job.jobDescription || "",
-              eligibleProjects,
-              desiredCount,
-            });
-
-            tailoringUsageSucceeded = true;
-            selectedProjectIds = [...locked, ...picked].join(",");
+            if (
+              emptySelection.remainingSlots > 0 &&
+              eligibleProjects.length > 0
+            ) {
+              await reserveTailoringUsage();
+              const picked = await pickProjectIdsForJob({
+                jobDescription: job.jobDescription || "",
+                eligibleProjects,
+                desiredCount: emptySelection.remainingSlots,
+              });
+              tailoringUsageSucceeded = true;
+              selectedProjectIds = picked.join(",");
+            } else {
+              selectedProjectIds = "";
+            }
           }
         } catch (error) {
           jobLogger.warn("Failed to suggest projects", { error });
@@ -769,7 +956,7 @@ export async function summarizeJob(
         ...(shouldUpdateSkills
           ? { tailoredSkills: tailoredSkills ?? undefined }
           : {}),
-        ...(shouldUpdateAllTailoring
+        ...(shouldUpdateProjects
           ? { selectedProjectIds: selectedProjectIds ?? undefined }
           : {}),
       });
@@ -836,13 +1023,13 @@ export async function generateFinalPdf(
       await reservePdfUsage();
 
       // Ready jobs already have a usable PDF; keep them visible while regenerating.
-      if (job.status !== "ready") {
-        await jobsRepo.updateJob(job.id, {
-          status: "processing",
-          pdfRegenerating: true,
-        });
-      } else {
-        await jobsRepo.updateJob(job.id, { pdfRegenerating: true });
+      const claimedJob = await jobsRepo.updateJob(job.id, {
+        ...(job.status !== "ready" ? { status: "processing" } : {}),
+        pdfRegenerating: true,
+      });
+      if (!claimedJob) {
+        await settlePdfUsage(0);
+        return { success: false, error: "Job not found" };
       }
       pdfRegeneratingMarked = true;
 
@@ -901,6 +1088,13 @@ export async function generateFinalPdf(
       });
       if (!updatedJob) {
         const latestJob = await jobsRepo.getJobById(job.id);
+        if (!latestJob) {
+          await removeStoredJobPdf(job.id).catch((error) => {
+            jobLogger.warn("Failed to remove PDF generated for a deleted job", {
+              error,
+            });
+          });
+        }
         if (
           latestJob?.pdfRegenerating &&
           (latestJob.status !== expectedStatusAtCommit ||

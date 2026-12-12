@@ -1,5 +1,10 @@
 export type LlmProvider =
+  | "atlascloud"
+  | "litellm"
   | "openrouter"
+  | "orcarouter"
+  | "requesty"
+  | "api_route"
   | "lmstudio"
   | "ollama"
   | "openai"
@@ -8,6 +13,7 @@ export type LlmProvider =
   | "glm"
   | "gemini"
   | "gemini_cli"
+  | "claude_cli"
   | "codex";
 
 export type ResponseMode = "json_schema" | "json_object" | "text" | "none";
@@ -77,6 +83,8 @@ export type LlmServiceOptions = {
   provider?: string | null;
   baseUrl?: string | null;
   apiKey?: string | null;
+  allowEnvironmentCredentials?: boolean;
+  allowCliProviders?: boolean;
 };
 
 export type ProviderStrategy = {

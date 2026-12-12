@@ -1,13 +1,15 @@
-import { unprocessableEntity } from "@infra/errors";
+import { forbidden, unprocessableEntity } from "@infra/errors";
 import { logger } from "@infra/logger";
 import { getRequestId } from "@infra/request-context";
 import { getJobOpsAppStatus } from "@server/config/app-mode";
 import { isDemoMode } from "@server/config/demo";
 import { getSetting } from "@server/repositories/settings";
+import { getCurrentAccountEntitlements } from "@server/services/account-entitlements";
 import { enqueueAutoPdfRegenerationForSettingsChanges } from "@server/services/auto-pdf-regeneration";
 import { getDesignResumeStatus } from "@server/services/design-resume";
 import { getOriginalEnvValue } from "@server/services/envSettings";
 import { resolveLlmApiKey } from "@server/services/llm/credentials";
+import { isHostedLocalProvider } from "@server/services/llm/hosted-policy";
 import { LlmService } from "@server/services/llm/service";
 import { clearProfileCache } from "@server/services/profile";
 import {
@@ -43,6 +45,17 @@ export type OnboardingModelActionInput = {
   model?: string | null;
 };
 
+export type OnboardingProfileActionInput = {
+  country?: string | null;
+  cities: string[];
+  workplaceTypes: Array<"remote" | "hybrid" | "onsite">;
+  requiresVisaSponsorship: boolean;
+};
+
+export type OnboardingResumeConfirmActionInput = {
+  source: string;
+};
+
 export type OnboardingRxResumeActionInput = {
   apiKey?: string | null;
   baseUrl?: string | null;
@@ -53,6 +66,7 @@ export type OnboardingRxResumeActionInput = {
 function getDefaultValidationBaseUrl(
   provider: string | undefined,
 ): string | undefined {
+  if (provider === "litellm") return "http://localhost:4000";
   if (provider === "lmstudio") return "http://localhost:1234";
   if (provider === "ollama") return "http://localhost:11434";
   if (provider === "openai_compatible") return "https://api.openai.com";
@@ -77,6 +91,7 @@ export async function validateLlm(options: {
   provider?: string | null;
   baseUrl?: string | null;
 }): Promise<ValidationResponse> {
+  const hostedMode = getJobOpsAppStatus().appMode === "hosted";
   const [storedApiKey, storedProvider, storedBaseUrl] = await Promise.all([
     getSetting("llmApiKey"),
     getSetting("llmProvider"),
@@ -84,9 +99,12 @@ export async function validateLlm(options: {
   ]);
 
   const normalizedProvider = normalizeLlmProviderValue(
-    options.provider?.trim() || storedProvider?.trim() || undefined,
+    options.provider?.trim() ||
+      storedProvider?.trim() ||
+      (hostedMode ? "openrouter" : undefined),
   );
   const shouldUseBaseUrl =
+    normalizedProvider === "litellm" ||
     normalizedProvider === "lmstudio" ||
     normalizedProvider === "ollama" ||
     normalizedProvider === "glm" ||
@@ -96,16 +114,38 @@ export async function validateLlm(options: {
   const resolvedBaseUrl = shouldUseBaseUrl
     ? hasExplicitBaseUrlOverride
       ? options.baseUrl?.trim() ||
-        getOriginalEnvValue("LLM_BASE_URL")?.trim() ||
+        (hostedMode
+          ? undefined
+          : getOriginalEnvValue("LLM_BASE_URL")?.trim()) ||
         getDefaultValidationBaseUrl(normalizedProvider)
       : storedBaseUrl?.trim() ||
-        getOriginalEnvValue("LLM_BASE_URL")?.trim() ||
+        (hostedMode
+          ? undefined
+          : getOriginalEnvValue("LLM_BASE_URL")?.trim()) ||
         undefined
     : undefined;
+  const userBaseUrl = hasExplicitBaseUrlOverride
+    ? options.baseUrl?.trim()
+    : storedBaseUrl?.trim();
   const resolvedApiKey = resolveLlmApiKey({
     storedApiKey: options.apiKey ?? storedApiKey,
     provider: normalizedProvider,
+    allowEnvironmentCredentials: !hostedMode,
   });
+
+  const hasCustomUserBaseUrl =
+    Boolean(userBaseUrl) &&
+    userBaseUrl !== getDefaultValidationBaseUrl(normalizedProvider);
+  if (
+    hostedMode &&
+    (isHostedLocalProvider(normalizedProvider) || hasCustomUserBaseUrl)
+  ) {
+    return {
+      valid: false,
+      message:
+        "Hosted LLM providers must use supported public provider endpoints.",
+    };
+  }
 
   logger.debug("LLM onboarding validation resolved config", {
     provider: normalizedProvider ?? null,
@@ -118,6 +158,8 @@ export async function validateLlm(options: {
     apiKey: resolvedApiKey,
     provider: normalizedProvider,
     baseUrl: resolvedBaseUrl,
+    allowEnvironmentCredentials: !hostedMode,
+    allowCliProviders: !hostedMode,
   });
   return llm.validateCredentials();
 }
@@ -321,16 +363,50 @@ function buildRequirement(args: {
 }
 
 async function buildModelRequirement(): Promise<OnboardingRequirement> {
-  const [provider, baseUrl, model] = await Promise.all([
+  const [provider, baseUrl, model, completed] = await Promise.all([
     getSetting("llmProvider"),
     getSetting("llmBaseUrl"),
     getSetting("model"),
+    getSetting("onboardingLlmCompleted"),
   ]);
-  const validation = await validateLlm({});
   const normalizedProvider = normalizeLlmProviderValue(provider);
   const providerLabel = normalizedProvider ?? "selected provider";
 
-  if (validation.valid) {
+  if (completed === "1") {
+    if (normalizedProvider === "codex") {
+      const validation = await validateLlm({ provider: "codex" });
+      if (!validation.valid) {
+        return buildRequirement({
+          id: "model",
+          status: "needs_action",
+          title: "Reconnect Codex",
+          message:
+            validation.message ||
+            "The saved Codex sign-in is no longer usable. Sign in again before continuing.",
+          primaryAction: "connect_model",
+          details: {
+            provider: normalizedProvider,
+            baseUrl: null,
+          },
+        });
+      }
+    }
+
+    if (normalizedProvider === "litellm" && !model?.trim()) {
+      return buildRequirement({
+        id: "model",
+        status: "needs_action",
+        title: "Choose a LiteLLM model",
+        message:
+          "LiteLLM is connected. Choose one of the models your proxy serves before continuing.",
+        primaryAction: "connect_model",
+        details: {
+          provider: normalizedProvider,
+          baseUrl: baseUrl?.trim() || null,
+        },
+      });
+    }
+
     if (normalizedProvider === "ollama" && !model?.trim()) {
       return buildRequirement({
         id: "model",
@@ -359,24 +435,12 @@ async function buildModelRequirement(): Promise<OnboardingRequirement> {
       },
     });
   }
-
-  const status = classifyValidation(validation);
   return buildRequirement({
     id: "model",
-    status,
-    title:
-      status === "checking_unavailable"
-        ? "Model check is unavailable"
-        : status === "invalid"
-          ? "Model connection needs attention"
-          : "Connect your LLM",
-    message: getModelValidationMessage({
-      validation,
-      provider: normalizedProvider,
-      providerLabel,
-    }),
-    primaryAction:
-      status === "checking_unavailable" ? "recheck" : "connect_model",
+    status: "needs_action",
+    title: "Connect your AI provider",
+    message: `Choose and verify ${providerLabel}. The connection is saved only after the server confirms it can be used.`,
+    primaryAction: "connect_model",
     details: {
       provider: normalizedProvider ?? null,
       baseUrl: baseUrl?.trim() || null,
@@ -385,17 +449,25 @@ async function buildModelRequirement(): Promise<OnboardingRequirement> {
 }
 
 async function buildResumeRequirement(): Promise<OnboardingRequirement> {
-  const localStatus = await getDesignResumeStatus();
+  const [localStatus, confirmedSource] = await Promise.all([
+    getDesignResumeStatus(),
+    getSetting("onboardingResumeConfirmedSource"),
+  ]);
   if (localStatus.exists) {
+    const source = `local:${localStatus.documentId}`;
     return buildRequirement({
       id: "resume",
-      status: "ready",
-      title: "Resume loaded",
+      status: confirmedSource === source ? "ready" : "needs_action",
+      title:
+        confirmedSource === source ? "Resume confirmed" : "Review your resume",
       message:
-        "Your resume is ready to drive job matching, fit assessment, search terms, and application workflows.",
-      primaryAction: "none",
+        confirmedSource === source
+          ? "You confirmed the resume Job Ops should use for matching and applications."
+          : "Check the parsed resume, then confirm that Job Ops loaded the correct document.",
+      primaryAction: confirmedSource === source ? "none" : "confirm_resume",
       details: {
         source: "local",
+        confirmationSource: source,
         documentId: localStatus.documentId ?? null,
         updatedAt: localStatus.updatedAt ?? null,
       },
@@ -433,14 +505,22 @@ async function buildResumeRequirement(): Promise<OnboardingRequirement> {
 
   const validation = await validateResumeConfig();
   if (validation.valid) {
+    const source = `rxresume:${resumeId}`;
     return buildRequirement({
       id: "resume",
-      status: "ready",
-      title: "Resume loaded",
+      status: confirmedSource === source ? "ready" : "needs_action",
+      title:
+        confirmedSource === source ? "Resume confirmed" : "Review your resume",
       message:
-        "The selected Reactive Resume template is ready to drive matching, fit assessment, search terms, and application workflows.",
-      primaryAction: "none",
-      details: { source: "rxresume", resumeId },
+        confirmedSource === source
+          ? "You confirmed the Reactive Resume template Job Ops should use."
+          : "Check the selected Reactive Resume document, then confirm it before continuing.",
+      primaryAction: confirmedSource === source ? "none" : "confirm_resume",
+      details: {
+        source: "rxresume",
+        resumeId,
+        confirmationSource: source,
+      },
     });
   }
 
@@ -497,14 +577,68 @@ async function buildHostedResumeRequirement(): Promise<OnboardingRequirement> {
   });
 }
 
+async function migrateLegacyOnboardingState(args: {
+  hostedMode: boolean;
+  userEditableLlmSettings: boolean;
+}): Promise<void> {
+  if ((await getSetting("onboardingLegacyMigrationPending")) !== "1") return;
+
+  const update: UpdateSettingsInput = {
+    onboardingProfileCompleted: true,
+    onboardingLegacyMigrationPending: false,
+  };
+
+  if (args.userEditableLlmSettings) {
+    const [provider, model, validation] = await Promise.all([
+      getSetting("llmProvider"),
+      getSetting("model"),
+      validateLlm({}),
+    ]);
+    const normalizedProvider = normalizeLlmProviderValue(provider);
+    update.onboardingLlmCompleted =
+      validation.valid &&
+      !(
+        (normalizedProvider === "ollama" || normalizedProvider === "litellm") &&
+        !model?.trim()
+      );
+  }
+
+  if (!args.hostedMode) {
+    const localStatus = await getDesignResumeStatus();
+    if (localStatus.exists && localStatus.documentId) {
+      update.onboardingResumeConfirmedSource = `local:${localStatus.documentId}`;
+    } else {
+      const { resumeId } = await getConfiguredRxResumeBaseResumeId();
+      if (resumeId && (await validateResumeConfig()).valid) {
+        update.onboardingResumeConfirmedSource = `rxresume:${resumeId}`;
+      }
+    }
+  }
+
+  await applySettingsUpdates(update);
+  logger.info("Migrated legacy onboarding state", {
+    requestId: getRequestId() ?? null,
+    modelReady: update.onboardingLlmCompleted ?? null,
+    resumeReady: Boolean(update.onboardingResumeConfirmedSource),
+  });
+}
+
 export async function getOnboardingStatus(): Promise<OnboardingStatusResponse> {
   const appStatus = getJobOpsAppStatus();
-  const userEditableLlmSettings =
-    appStatus.capabilities.userEditableLlmSettings;
   const hostedMode = appStatus.appMode === "hosted";
+  const userEditableLlmSettings = hostedMode
+    ? (await getCurrentAccountEntitlements()).userEditableLlmSettings
+    : appStatus.capabilities.userEditableLlmSettings;
 
   if (isDemoMode()) {
     const requirements: OnboardingRequirement[] = [
+      buildRequirement({
+        id: "profile",
+        status: "ready",
+        title: "Search preferences saved",
+        message: "Demo mode includes search preferences.",
+        primaryAction: "none",
+      }),
       ...(userEditableLlmSettings
         ? [
             buildRequirement({
@@ -527,14 +661,35 @@ export async function getOnboardingStatus(): Promise<OnboardingStatusResponse> {
     return { complete: true, nextRequirementId: null, requirements };
   }
 
+  await migrateLegacyOnboardingState({
+    hostedMode,
+    userEditableLlmSettings,
+  });
+
+  const profileCompleted = await getSetting("onboardingProfileCompleted");
+  const profileRequirement = buildRequirement({
+    id: "profile",
+    status: profileCompleted === "1" ? "ready" : "needs_action",
+    title:
+      profileCompleted === "1"
+        ? "Search preferences saved"
+        : "Tell us where you want to work",
+    message:
+      profileCompleted === "1"
+        ? "Your location and workplace preferences will seed future runs."
+        : "Add your preferred locations and workplace style so Job Ops can prepare sensible run defaults and sponsor-focused sources.",
+    primaryAction: profileCompleted === "1" ? "none" : "save_profile",
+  });
   const requirements = userEditableLlmSettings
     ? [
+        profileRequirement,
         await buildModelRequirement(),
         hostedMode
           ? await buildHostedResumeRequirement()
           : await buildResumeRequirement(),
       ]
     : [
+        profileRequirement,
         hostedMode
           ? await buildHostedResumeRequirement()
           : await buildResumeRequirement(),
@@ -577,6 +732,12 @@ async function persistOnboardingSettings(
 export async function saveOnboardingModelAction(
   input: OnboardingModelActionInput,
 ): Promise<OnboardingStatusResponse> {
+  if (
+    getJobOpsAppStatus().appMode === "hosted" &&
+    !(await getCurrentAccountEntitlements()).userEditableLlmSettings
+  ) {
+    throw forbidden("This hosted account uses the included AI provider.");
+  }
   const provider = normalizeLlmProviderValue(input.provider);
   const [storedProvider, storedModel] = await Promise.all([
     getSetting("llmProvider"),
@@ -588,6 +749,21 @@ export async function saveOnboardingModelAction(
     provider === "ollama" &&
     storedNormalizedProvider === "ollama" &&
     Boolean(storedModel?.trim());
+
+  const hasSavedLiteLlmModel =
+    provider === "litellm" &&
+    storedNormalizedProvider === "litellm" &&
+    Boolean(storedModel?.trim());
+
+  if (provider === "litellm" && !hasInputModel && !hasSavedLiteLlmModel) {
+    throw unprocessableEntity(
+      "Choose a LiteLLM model before continuing. If no models appear, check the proxy URL and virtual key.",
+      {
+        provider,
+        status: null,
+      },
+    );
+  }
 
   if (provider === "ollama" && !hasInputModel && !hasSavedOllamaModel) {
     throw unprocessableEntity(
@@ -632,8 +808,51 @@ export async function saveOnboardingModelAction(
   if (input.baseUrl !== undefined) update.llmBaseUrl = input.baseUrl ?? "";
   if (input.apiKey?.trim()) update.llmApiKey = input.apiKey.trim();
   if (input.model?.trim()) update.model = input.model.trim();
+  update.onboardingLlmCompleted = true;
 
   await persistOnboardingSettings(update, route);
+  return getOnboardingStatus();
+}
+
+export async function saveOnboardingProfileAction(
+  input: OnboardingProfileActionInput,
+): Promise<OnboardingStatusResponse> {
+  const route = "POST /api/onboarding/actions/profile";
+  await persistOnboardingSettings(
+    {
+      searchCities: input.cities.join("|"),
+      workplaceTypes: input.workplaceTypes,
+      jobspyCountryIndeed: input.country?.trim() || null,
+      showSponsorInfo: input.requiresVisaSponsorship,
+      onboardingProfileCompleted: true,
+    },
+    route,
+  );
+  return getOnboardingStatus();
+}
+
+export async function confirmOnboardingResumeAction(
+  input: OnboardingResumeConfirmActionInput,
+): Promise<OnboardingStatusResponse> {
+  const localStatus = await getDesignResumeStatus();
+  const { resumeId } = await getConfiguredRxResumeBaseResumeId();
+  const validSources = new Set<string>();
+  if (localStatus.exists && localStatus.documentId) {
+    validSources.add(`local:${localStatus.documentId}`);
+  }
+  if (resumeId && (await validateResumeConfig()).valid) {
+    validSources.add(`rxresume:${resumeId}`);
+  }
+  if (!validSources.has(input.source)) {
+    throw unprocessableEntity(
+      "The selected resume changed before it could be confirmed. Review the current resume and try again.",
+      { source: input.source },
+    );
+  }
+  await persistOnboardingSettings(
+    { onboardingResumeConfirmedSource: input.source },
+    "POST /api/onboarding/actions/resume/confirm",
+  );
   return getOnboardingStatus();
 }
 

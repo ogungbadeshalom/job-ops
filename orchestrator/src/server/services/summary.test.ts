@@ -78,7 +78,7 @@ describe("generateTailoring", () => {
       },
     };
 
-    await generateTailoring("Build APIs", profile);
+    await generateTailoring("<p>Build <strong>APIs</strong></p>", profile);
 
     expect(callJsonMock).toHaveBeenCalledTimes(1);
 
@@ -103,6 +103,42 @@ describe("generateTailoring", () => {
     expect(request?.messages?.[0]?.content).toContain(
       'Keep "headline" in the exact original job-title wording from the JD.',
     );
+    expect(request?.messages?.[0]?.content).toContain("Build APIs");
+    expect(request?.messages?.[0]?.content).not.toContain("<strong>");
+    expect(request?.messages?.[0]?.content).toContain(
+      '"basics":{"name":"Test User"',
+    );
+  });
+
+  it("omits globally excluded projects from the tailoring prompt", async () => {
+    vi.mocked(getSetting).mockImplementation(async (key) =>
+      key === "resumeProjects"
+        ? JSON.stringify({
+            maxProjects: 1,
+            lockedProjectIds: ["included"],
+            aiSelectableProjectIds: [],
+          })
+        : null,
+    );
+
+    await generateTailoring("Build APIs", {
+      sections: {
+        projects: {
+          items: ["included", "excluded"].map((id) => ({
+            id,
+            name: `${id} project`,
+            description: id,
+            summary: id,
+            date: "2026",
+            visible: true,
+          })),
+        },
+      },
+    });
+
+    const prompt = callJsonMock.mock.calls.at(-1)?.[0]?.messages?.[0]?.content;
+    expect(prompt).toContain("included project");
+    expect(prompt).not.toContain("excluded project");
   });
 
   it("removes language directives from constraints so explicit language settings win", async () => {

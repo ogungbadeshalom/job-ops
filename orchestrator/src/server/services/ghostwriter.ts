@@ -47,6 +47,8 @@ type LlmRuntimeSettings = {
   provider: string | null;
   baseUrl: string | null;
   apiKey: string | null;
+  allowEnvironmentCredentials?: boolean;
+  allowCliProviders?: boolean;
 };
 
 const abortControllers = new Map<string, AbortController>();
@@ -74,6 +76,8 @@ const CHAT_RESPONSE_SCHEMA: JsonSchemaDefinition = {
     properties: {
       response: {
         type: "string",
+        description:
+          "The direct user-facing reply in plain text or Markdown. Do not serialize JSON into this string unless the user explicitly asks for JSON.",
       },
     },
     required: ["response"],
@@ -327,8 +331,17 @@ async function imageInputCapabilityReason(
       : `The selected Gemini model (${input.model}) is not recognized as image-capable.`;
   }
 
+  if (provider === "claude_cli") {
+    return /^(claude-|sonnet$|opus$|haiku$|fable$)/.test(model)
+      ? null
+      : `The selected Claude model (${input.model}) is not recognized as image-capable.`;
+  }
+
   if (
+    provider === "atlascloud" ||
+    provider === "litellm" ||
     provider === "openrouter" ||
+    provider === "orcarouter" ||
     provider === "openai_compatible" ||
     provider === "glm"
   ) {
@@ -758,6 +771,8 @@ async function runAssistantReply(
       provider: llmConfig.provider,
       baseUrl: llmConfig.baseUrl,
       apiKey: llmConfig.apiKey,
+      allowEnvironmentCredentials: llmConfig.allowEnvironmentCredentials,
+      allowCliProviders: llmConfig.allowCliProviders,
     });
 
     const llmResult = await llm.callJson<{ response: string }>({

@@ -102,7 +102,7 @@ describe("AI Service Resilience", () => {
       expect(global.fetch).not.toHaveBeenCalled();
     });
 
-    it("should throw LlmNotConfiguredError on API 500/400 errors", async () => {
+    it("should throw ScoringUnavailableError on API 5xx errors", async () => {
       vi.mocked(global.fetch).mockResolvedValue({
         ok: false,
         status: 500,
@@ -114,7 +114,7 @@ describe("AI Service Resilience", () => {
       );
     });
 
-    it("should throw LlmNotConfiguredError on Malformed/Invalid JSON in API response", async () => {
+    it("should throw ScoringUnavailableError on Malformed/Invalid JSON in API response", async () => {
       const mockResponse = {
         ok: true,
         json: async () => ({
@@ -249,8 +249,41 @@ describe("AI Service Resilience", () => {
         desiredCount: 2,
       });
 
-      // Should strip p999 and only return p1
-      expect(result).toEqual(["p1"]);
+      // Invalid IDs are removed and deterministic fallback fills the slot.
+      expect(result).toEqual(["p1", "p2"]);
+    });
+
+    it("tops up a short AI ranking deterministically", async () => {
+      vi.mocked(global.fetch).mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({ selectedProjectIds: ["p2"] }),
+              },
+            },
+          ],
+        }),
+      } as any);
+
+      const result = await pickProjectIdsForJob({
+        jobDescription: "React dev",
+        eligibleProjects: [
+          ...mockProjects,
+          {
+            id: "p3",
+            name: "Project 3",
+            description: "Other",
+            summaryText: "Other",
+            date: "2024",
+            isVisibleInBase: false,
+          },
+        ],
+        desiredCount: 3,
+      });
+
+      expect(result).toEqual(["p2", "p1", "p3"]);
     });
   });
 });
